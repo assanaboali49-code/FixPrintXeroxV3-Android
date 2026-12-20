@@ -1,0 +1,1 @@
+-keep class com.fixprint.plugin.data.** { *; }

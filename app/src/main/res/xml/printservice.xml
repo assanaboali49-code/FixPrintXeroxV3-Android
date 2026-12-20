@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<print-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.fixprint.plugin.ui.MainActivity"
+    android:addPrintersActivity="com.fixprint.plugin.ui.MainActivity"
+    android:advancedPrintOptionsActivity="com.fixprint.plugin.ui.AdvancedPrintOptionsActivity"
+    android:vendor="FixPrint v3 Xerox" />

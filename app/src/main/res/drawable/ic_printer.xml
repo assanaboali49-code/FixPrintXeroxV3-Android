@@ -1,0 +1,49 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer lighter blue border for crisp contrast on both dark and light wallpapers -->
+    <path
+        android:fillColor="#42A5F5"
+        android:pathData="M24,6 H84 A18,18 0 0 1 102,24 V84 A18,18 0 0 1 84,102 H24 A18,18 0 0 1 6,84 V24 A18,18 0 0 1 24,6 Z" />
+
+    <!-- Inner royal blue rounded square background -->
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M26,9.5 H82 A16.5,16.5 0 0 1 98.5,26 V82 A16.5,16.5 0 0 1 82,98.5 H26 A16.5,16.5 0 0 1 9.5,82 V26 A16.5,16.5 0 0 1 26,9.5 Z" />
+
+    <!-- Top paper sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,24 H72 V40 H36 Z" />
+
+    <!-- Printer body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M27,40 H81 A8,8 0 0 1 89,48 V64 A8,8 0 0 1 81,72 H76 V62 H32 V72 H27 A8,8 0 0 1 19,64 V48 A8,8 0 0 1 27,40 Z" />
+
+    <!-- Printer slot shadow -->
+    <path
+        android:fillColor="#0D47A1"
+        android:pathData="M32,58 H76 V64 H32 Z" />
+
+    <!-- Bottom output paper sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,61 H72 V84 H36 Z" />
+
+    <!-- Crisp text lines on output paper -->
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M42,68 H66 V71.5 H42 Z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M42,75.5 H66 V79 H42 Z" />
+
+    <!-- Bright cyan status indicator dot -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M78,49 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+</vector>

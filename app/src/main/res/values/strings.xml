@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FixPrint v3 Xerox</string>
+    <string name="print_service_name">FixPrint v3 (Xerox Edition)</string>
+    <string name="advanced_options_title">خيارات الطباعة المتقدمة</string>
+    <string name="no_printers_yet">مفيش طابعات محفوظة لسه.\nاضغط \"إضافة طابعة\" أو \"بحث على الشبكة\".</string>
+</resources>

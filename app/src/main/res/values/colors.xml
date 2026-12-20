@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#1D4ED8</color>
+    <color name="primary_dark">#1E3A8A</color>
+    <color name="accent">#0F766E</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="background">#F1F5F9</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="danger">#B91C1C</color>
+    <color name="success">#15803D</color>
+    <color name="badge_default_bg">#DCFCE7</color>
+    <color name="badge_default_text">#166534</color>
+</resources>
