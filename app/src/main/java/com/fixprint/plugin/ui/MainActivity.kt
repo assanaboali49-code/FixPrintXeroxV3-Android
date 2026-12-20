@@ -359,19 +359,25 @@ class MainActivity : AppCompatActivity() {
     private fun querySnmp(printer: PrinterConfig) {
         Toast.makeText(this, "جاري قراءة الحبر والعداد من ${printer.ip}...", Toast.LENGTH_SHORT).show()
         scope.launch {
-            val info = withContext(Dispatchers.IO) { SnmpClient.queryStatus(printer.ip) }
-            val sb = StringBuilder()
-            sb.append("الموديل: ").append(info.model ?: "غير متاح").append("\n")
-            sb.append("العداد الكلي: ").append(info.pageCount?.toString() ?: "غير متاح").append("\n\n")
-            if (info.supplies.isEmpty()) {
-                sb.append("لم ترد بيانات الأحبار (تأكد من تفعيل SNMP v1/v2c على الماكينة).")
-            } else {
-                sb.append("الأحبار والمستهلكات:\n")
-                info.supplies.forEach { sb.append("• ").append(it.name).append(": ").append(it.percent).append("%\n") }
-            }
+            val res = withContext(Dispatchers.IO) { SnmpClient.queryStatus(printer.ip) }
+            val msg = res.getOrNull()?.let { report ->
+                val sb = StringBuilder()
+                sb.append("الموديل: ").append(report.description).append("\n")
+                sb.append("العداد الكلي: ").append(report.totalPages?.toString() ?: "غير متاح").append("\n\n")
+                if (report.supplies.isEmpty()) {
+                    sb.append("لم ترد بيانات الأحبار (تأكد من تفعيل SNMP v1/v2c على الماكينة).")
+                } else {
+                    sb.append("الأحبار والمستهلكات:\n")
+                    report.supplies.forEach { (name, pct) ->
+                        sb.append("• ").append(name).append(": ").append(pct).append("\n")
+                    }
+                }
+                sb.toString()
+            } ?: ("تعذر قراءة SNMP: " + (res.exceptionOrNull()?.message ?: "تأكد من تفعيل SNMP v1/v2c على الماكينة"))
+
             AlertDialog.Builder(this@MainActivity)
                 .setTitle("حالة الماكينة — ${printer.name}")
-                .setMessage(sb.toString())
+                .setMessage(msg)
                 .setPositiveButton("حسناً", null)
                 .show()
         }
