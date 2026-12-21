@@ -22,6 +22,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.fixprint.plugin.R
@@ -104,6 +106,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val uiPrefs = getSharedPreferences("fixprint_ui", MODE_PRIVATE)
+        val isDark = uiPrefs.getBoolean("dark_mode", false)
+        AppCompatDelegate.setDefaultNightMode(
+            if (isDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        )
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
@@ -168,6 +175,16 @@ class MainActivity : AppCompatActivity() {
             store.clearJobLogs()
             refreshJobLogs()
         }
+        val btnDark = findViewById<Button>(R.id.btnToggleDark)
+        btnDark.text = if (isDark) "☀️" else "🌙"
+        btnDark.setOnClickListener {
+            val next = !uiPrefs.getBoolean("dark_mode", false)
+            uiPrefs.edit().putBoolean("dark_mode", next).apply()
+            AppCompatDelegate.setDefaultNightMode(
+                if (next) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+            )
+        }
+
         findViewById<Button>(R.id.btnOpenPrintSettings).setOnClickListener {
             runCatching { startActivity(Intent(Settings.ACTION_PRINT_SETTINGS)) }
                 .onFailure { Toast.makeText(this, "افتح الإعدادات → الاتصال → الطباعة", Toast.LENGTH_LONG).show() }
@@ -234,12 +251,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 text = "$typeAr • ${j.deviceName} (${timeFmt.format(Date(j.timestampMs))})"
                 textSize = 13f
-                setTextColor(Color.parseColor("#0F172A"))
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
             }
             val detail = TextView(this).apply {
                 text = j.detail
                 textSize = 11.5f
-                setTextColor(if (j.success) Color.parseColor("#475569") else Color.parseColor("#B91C1C"))
+                setTextColor(ContextCompat.getColor(this@MainActivity, if (j.success) R.color.text_secondary else R.color.danger))
             }
             info.addView(title)
             info.addView(detail)
