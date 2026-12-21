@@ -311,7 +311,7 @@ object EsclScanner {
         var prevHash: String? = null
         var jobCompletedNaturally = false
         try {
-            val maxPages = if (source == "Feeder") 80 else 1
+            val maxPages = if (source == "Feeder") 120 else 1
             for (pageIndex in 1..maxPages) {
                 onProgress(
                     if (source == "Feeder" && settings.duplex) {
@@ -397,7 +397,7 @@ object EsclScanner {
         val finalBytes = when {
             wantsPdf && firstIsPdf && pages.size == 1 -> pages.first()
             wantsPdf && firstIsPdf && pages.size > 1 -> mergeMultiplePdfs(context, pages)
-            wantsPdf && !firstIsPdf -> wrapJpegsToPdf(pages)
+            wantsPdf && !firstIsPdf -> wrapJpegsToPdf(pages, context)
             else -> pages.first()
         }
         val finalMime = if (wantsPdf && isPdfBytes(finalBytes)) "application/pdf" else "image/jpeg"
@@ -512,9 +512,9 @@ object EsclScanner {
     }
 
     private fun fetchNextDocumentWithRetry(docUrl: String, onProgress: (String) -> Unit): ByteArray? {
-        val maxAttempts = 12
+        val maxAttempts = 25
         for (attempt in 1..maxAttempts) {
-            val getConn = openConnection(docUrl, "GET", 60000).apply {
+            val getConn = openConnection(docUrl, "GET", 90000).apply {
                 setRequestProperty("Connection", "close")
             }
             try {
@@ -524,7 +524,7 @@ object EsclScanner {
                     code in 200..299 -> {
                         val bytes = getConn.inputStream.use { input ->
                             val out = ByteArrayOutputStream()
-                            val buf = ByteArray(16384)
+                            val buf = ByteArray(32768)
                             while (true) {
                                 val n = input.read(buf)
                                 if (n < 0) break
@@ -537,7 +537,7 @@ object EsclScanner {
                     code == 503 || code == 202 || code == 409 -> {
                         if (attempt < maxAttempts) {
                             onProgress("الماكينة تجهّز الصورة... إعادة المحاولة ($attempt/$maxAttempts)")
-                            Thread.sleep(1200L)
+                            Thread.sleep(1500L)
                             continue
                         } else {
                             throw IllegalStateException("فشل استلام ملف السكان (HTTP $code) بعد $maxAttempts محاولات — الماكينة مشغولة")
@@ -571,7 +571,7 @@ object EsclScanner {
      * Embeds the EXACT raw JPEG bytes from the Xerox scanner with ZERO decoding,
      * ZERO downscaling, and ZERO re-compression (fixes blurry/shaky 595x842 rasterization).
      */
-    fun wrapJpegsToPdf(jpegs: List<ByteArray>): ByteArray {
+    fun wrapJpegsToPdf(jpegs: List<ByteArray>, context: Context? = null): ByteArray {
         val validImages = mutableListOf<Triple<ByteArray, Int, Int>>()
         for (imgBytes in jpegs) {
             if (isPdfBytes(imgBytes) || imgBytes.size < 16) continue
@@ -583,16 +583,28 @@ object EsclScanner {
         }
         if (validImages.isEmpty()) return ByteArray(0)
 
-        val out = ByteArrayOutputStream()
-        val offsets = mutableListOf<Int>()
-        offsets.add(0) // object 0 (free)
+        val tmpPdfFile = context?.let { File(it.cacheDir, "escl_build_${System.currentTimeMillis()}.pdf") }
+        var written = 0L
+        val rawOut: java.io.OutputStream = if (tmpPdfFile != null) {
+            java.io.BufferedOutputStream(FileOutputStream(tmpPdfFile), 32768)
+        } else {
+            ByteArrayOutputStream()
+        }
+        val out = object : java.io.OutputStream() {
+            override fun write(b: Int) { rawOut.write(b); written++ }
+            override fun write(b: ByteArray, off: Int, len: Int) { rawOut.write(b, off, len); written += len }
+            override fun flush() { rawOut.flush() }
+            override fun close() { rawOut.close() }
+        }
+        val offsets = mutableListOf<Long>()
+        offsets.add(0L) // object 0 (free)
 
         fun writeAscii(s: String) {
             out.write(s.toByteArray(StandardCharsets.US_ASCII))
         }
 
         fun beginObj(id: Int) {
-            offsets.add(out.size())
+            offsets.add(written)
             writeAscii("$id 0 obj\n")
         }
 
@@ -664,7 +676,7 @@ object EsclScanner {
             )
         }
 
-        val xrefOffset = out.size()
+        val xrefOffset = written
         writeAscii("xref\n0 ${offsets.size}\n")
         writeAscii("0000000000 65535 f \n")
         for (i in 1 until offsets.size) {
@@ -673,7 +685,17 @@ object EsclScanner {
         writeAscii(
             "trailer\n<< /Size ${offsets.size} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n"
         )
-        return out.toByteArray()
+        out.flush()
+        out.close()
+        return if (tmpPdfFile != null) {
+            try {
+                tmpPdfFile.readBytes()
+            } finally {
+                runCatching { tmpPdfFile.delete() }
+            }
+        } else {
+            (rawOut as ByteArrayOutputStream).toByteArray()
+        }
     }
 
     private fun detectJpegComponents(bytes: ByteArray): Int {
