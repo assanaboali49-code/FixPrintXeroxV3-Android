@@ -566,33 +566,137 @@ object EsclScanner {
             bytes[3] == 'F'.code.toByte()
     }
 
+    /**
+     * Lossless direct JPEG-to-PDF (/DCTDecode) wrapper.
+     * Embeds the EXACT raw JPEG bytes from the Xerox scanner with ZERO decoding,
+     * ZERO downscaling, and ZERO re-compression (fixes blurry/shaky 595x842 rasterization).
+     */
     fun wrapJpegsToPdf(jpegs: List<ByteArray>): ByteArray {
-        val pdf = PdfDocument()
-        try {
-            var pageNo = 1
-            for (imgBytes in jpegs) {
-                if (isPdfBytes(imgBytes)) continue
-                val bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size) ?: continue
-                try {
-                    val isLandscape = bmp.width > bmp.height
-                    val pageW = if (isLandscape) 842 else 595
-                    val pageH = if (isLandscape) 595 else 842
-                    val info = PdfDocument.PageInfo.Builder(pageW, pageH, pageNo++).create()
-                    val page = pdf.startPage(info)
-                    page.canvas.drawColor(Color.WHITE)
-                    val dst = fitRect(bmp.width, bmp.height, pageW.toFloat(), pageH.toFloat())
-                    page.canvas.drawBitmap(bmp, null, dst, null)
-                    pdf.finishPage(page)
-                } finally {
-                    bmp.recycle()
-                }
+        val validImages = mutableListOf<Triple<ByteArray, Int, Int>>()
+        for (imgBytes in jpegs) {
+            if (isPdfBytes(imgBytes) || imgBytes.size < 16) continue
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                validImages.add(Triple(imgBytes, opts.outWidth, opts.outHeight))
             }
-            val out = ByteArrayOutputStream()
-            pdf.writeTo(out)
-            return out.toByteArray()
-        } finally {
-            pdf.close()
         }
+        if (validImages.isEmpty()) return ByteArray(0)
+
+        val out = ByteArrayOutputStream()
+        val offsets = mutableListOf<Int>()
+        offsets.add(0) // object 0 (free)
+
+        fun writeAscii(s: String) {
+            out.write(s.toByteArray(StandardCharsets.US_ASCII))
+        }
+
+        fun beginObj(id: Int) {
+            offsets.add(out.size())
+            writeAscii("$id 0 obj\n")
+        }
+
+        writeAscii("%PDF-1.4\n")
+        out.write(byteArrayOf('%'.code.toByte(), 0xE2.toByte(), 0xE3.toByte(), 0xCF.toByte(), 0xD3.toByte(), '\n'.code.toByte()))
+
+        // Object 1: Catalog, Object 2: Pages
+        val pageObjIds = mutableListOf<Int>()
+        var nextObjId = 3
+        val pageSpecs = validImages.map { (bytes, w, h) ->
+            val imgId = nextObjId++
+            val contentId = nextObjId++
+            val pageId = nextObjId++
+            pageObjIds.add(pageId)
+            arrayOf(bytes, w, h, imgId, contentId, pageId)
+        }
+
+        beginObj(1)
+        writeAscii("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+        beginObj(2)
+        val kids = pageObjIds.joinToString(" ") { "$it 0 R" }
+        writeAscii("<< /Type /Pages /Count ${pageObjIds.size} /Kids [ $kids ] >>\nendobj\n")
+
+        for (spec in pageSpecs) {
+            val imgBytes = spec[0] as ByteArray
+            val imgW = spec[1] as Int
+            val imgH = spec[2] as Int
+            val imgId = spec[3] as Int
+            val contentId = spec[4] as Int
+            val pageId = spec[5] as Int
+
+            val colorSpace = if (detectJpegComponents(imgBytes) == 1) "/DeviceGray" else "/DeviceRGB"
+            val isLandscape = imgW > imgH
+            val pageW = if (isLandscape) 842.0 else 595.0
+            val pageH = if (isLandscape) 595.0 else 842.0
+            val scale = minOf(pageW / imgW.toDouble(), pageH / imgH.toDouble())
+            val drawW = imgW * scale
+            val drawH = imgH * scale
+            val offX = (pageW - drawW) / 2.0
+            val offY = (pageH - drawH) / 2.0
+
+            // Image XObject (raw JPEG stream, 100% lossless)
+            beginObj(imgId)
+            writeAscii(
+                "<< /Type /XObject /Subtype /Image /Width $imgW /Height $imgH " +
+                    "/ColorSpace $colorSpace /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.size} >>\nstream\n"
+            )
+            out.write(imgBytes)
+            writeAscii("\nendstream\nendobj\n")
+
+            // Page content stream placing the full-resolution JPEG cleanly inside the page
+            val contentStream = String.format(
+                java.util.Locale.US,
+                "q %.2f 0 0 %.2f %.2f %.2f cm /Im0 Do Q\n",
+                drawW, drawH, offX, offY
+            ).toByteArray(StandardCharsets.US_ASCII)
+
+            beginObj(contentId)
+            writeAscii("<< /Length ${contentStream.size} >>\nstream\n")
+            out.write(contentStream)
+            writeAscii("endstream\nendobj\n")
+
+            // Page object
+            beginObj(pageId)
+            writeAscii(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW.toInt()} ${pageH.toInt()}] " +
+                    "/Resources << /XObject << /Im0 $imgId 0 R >> >> /Contents $contentId 0 R >>\nendobj\n"
+            )
+        }
+
+        val xrefOffset = out.size()
+        writeAscii("xref\n0 ${offsets.size}\n")
+        writeAscii("0000000000 65535 f \n")
+        for (i in 1 until offsets.size) {
+            writeAscii(String.format(java.util.Locale.US, "%010d 00000 n \n", offsets[i]))
+        }
+        writeAscii(
+            "trailer\n<< /Size ${offsets.size} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n"
+        )
+        return out.toByteArray()
+    }
+
+    private fun detectJpegComponents(bytes: ByteArray): Int {
+        var i = 2
+        while (i + 9 < bytes.size) {
+            if ((bytes[i].toInt() and 0xFF) != 0xFF) {
+                i++
+                continue
+            }
+            val marker = bytes[i + 1].toInt() and 0xFF
+            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                return bytes[i + 9].toInt() and 0xFF
+            }
+            if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 || marker in 0xD0..0xD7) {
+                i += 2
+                continue
+            }
+            if (i + 3 >= bytes.size) break
+            val segLen = ((bytes[i + 2].toInt() and 0xFF) shl 8) or (bytes[i + 3].toInt() and 0xFF)
+            if (segLen < 2) break
+            i += 2 + segLen
+        }
+        return 3
     }
 
     private fun fitRect(srcW: Int, srcH: Int, dstW: Float, dstH: Float): RectF {
