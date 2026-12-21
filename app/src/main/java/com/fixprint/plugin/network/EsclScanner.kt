@@ -1,11 +1,17 @@
 package com.fixprint.plugin.network
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import com.fixprint.plugin.data.ScanSourceOption
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -23,8 +29,8 @@ data class ScanSettings(
     val format: String = "application/pdf",
     val duplex: Boolean = false,
     val landscape: Boolean = false,
-    val widthUnits: Int = 2480,  // ThreeHundredthsOfInches (A4 width default)
-    val heightUnits: Int = 3508  // ThreeHundredthsOfInches (A4 height default)
+    val widthUnits: Int = 2480,
+    val heightUnits: Int = 3508
 )
 
 data class ScanResult(
@@ -32,7 +38,8 @@ data class ScanResult(
     val mimeType: String,
     val pageCount: Int,
     val usedSource: String, // "Feeder" or "Platen"
-    val usedDpi: Int
+    val usedDpi: Int,
+    val rawPages: List<ByteArray> = emptyList()
 )
 
 object EsclScanner {
@@ -66,8 +73,7 @@ object EsclScanner {
             val ok = runCatching {
                 val conn = openConnection("$base/ScannerStatus", "GET", 5000)
                 try {
-                    val code = conn.responseCode
-                    code in 200..299
+                    conn.responseCode in 200..299
                 } finally {
                     conn.disconnect()
                 }
@@ -77,10 +83,6 @@ object EsclScanner {
         return "http://$cleanIp/eSCL"
     }
 
-    /**
-     * Checks eSCL /ScannerStatus to detect whether paper is currently loaded in the ADF.
-     * Returns true = ADF loaded, false = ADF empty, null = unknown.
-     */
     private fun queryAdfLoaded(baseUrl: String): Boolean? {
         return runCatching {
             val conn = openConnection("$baseUrl/ScannerStatus", "GET", 6000)
@@ -101,6 +103,7 @@ object EsclScanner {
     fun scan(
         ip: String,
         settings: ScanSettings,
+        context: Context? = null,
         onProgress: (String) -> Unit = {}
     ): Result<ScanResult> = runCatching {
         val cleanIp = ip.trim()
@@ -134,7 +137,15 @@ object EsclScanner {
             }
         }
 
-        val firstTry = runScanJob(baseUrl, cleanIp, settings, resolvedSource, settings.dpi, onProgress)
+        // Key fix for Xerox Duplex / Multi-page PDF errors:
+        // Request image/jpeg from the scanner for Feeder/Duplex/PDF jobs, then assemble a clean multi-page PDF locally!
+        val effectiveFormat = if (settings.format == "application/pdf" && (settings.duplex || resolvedSource == "Feeder")) {
+            "image/jpeg"
+        } else {
+            settings.format
+        }
+
+        val firstTry = runScanJob(baseUrl, cleanIp, settings, resolvedSource, settings.dpi, effectiveFormat, context, onProgress)
         if (firstTry.isSuccess) return@runCatching firstTry.getOrThrow()
 
         val firstErr = firstTry.exceptionOrNull()?.message.orEmpty()
@@ -144,14 +155,15 @@ object EsclScanner {
             (firstErr.contains("409") || firstErr.contains("404") || firstErr.contains("فارغ") || firstErr.contains("No pages"))
         ) {
             onProgress("الفيدر فاضي — تم التحويل تلقائياً إلى الزجاج...")
-            val platenTry = runScanJob(baseUrl, cleanIp, settings, "Platen", settings.dpi, onProgress)
+            val platenFmt = if (settings.format == "application/pdf") "image/jpeg" else settings.format
+            val platenTry = runScanJob(baseUrl, cleanIp, settings, "Platen", settings.dpi, platenFmt, context, onProgress)
             if (platenTry.isSuccess) return@runCatching platenTry.getOrThrow()
         }
 
         // If 600 DPI was rejected by model firmware, gracefully retry at 300 DPI
         if (settings.dpi > 300 && (firstErr.contains("400") || firstErr.contains("422") || firstErr.contains("500"))) {
             onProgress("الموديل رفض دقة ${settings.dpi} DPI — جاري إعادة المحاولة على 300 DPI...")
-            return@runCatching runScanJob(baseUrl, cleanIp, settings, resolvedSource, 300, onProgress).getOrThrow()
+            return@runCatching runScanJob(baseUrl, cleanIp, settings, resolvedSource, 300, effectiveFormat, context, onProgress).getOrThrow()
         }
 
         throw firstTry.exceptionOrNull() ?: IllegalStateException("فشل السكان")
@@ -163,10 +175,12 @@ object EsclScanner {
         settings: ScanSettings,
         source: String,
         dpi: Int,
+        requestFormat: String,
+        context: Context?,
         onProgress: (String) -> Unit
     ): Result<ScanResult> = runCatching {
         val scheme = if (baseUrl.startsWith("https")) "https" else "http"
-        val xml = buildScanSettingsXml(settings, source, dpi)
+        val xml = buildScanSettingsXml(settings, source, dpi, requestFormat)
 
         val postConn = openConnection("$baseUrl/ScanJobs", "POST", 20000).apply {
             doOutput = true
@@ -191,18 +205,15 @@ object EsclScanner {
 
         val pages = mutableListOf<ByteArray>()
         try {
-            val maxPages = if (source == "Feeder") 50 else 1
+            val maxPages = if (source == "Feeder") 80 else 1
             for (pageIndex in 1..maxPages) {
                 onProgress("جاري استلام الصفحة $pageIndex (${dpi} DPI)...")
                 val docBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
-                if (docBytes == null || docBytes.isEmpty()) {
-                    break
-                }
+                if (docBytes == null || docBytes.isEmpty()) break
                 pages.add(docBytes)
                 if (source != "Feeder") break
             }
         } finally {
-            // Crucial for Xerox AltaLink/VersaLink: ALWAYS delete the scan job so the scanner never stays busy (503)
             runCatching {
                 val delConn = openConnection(jobUrl, "DELETE", 5000)
                 try {
@@ -219,8 +230,10 @@ object EsclScanner {
 
         val wantsPdf = settings.format == "application/pdf"
         val firstIsPdf = isPdfBytes(pages.first())
+
         val finalBytes = when {
             wantsPdf && firstIsPdf && pages.size == 1 -> pages.first()
+            wantsPdf && firstIsPdf && pages.size > 1 -> mergeMultiplePdfs(context, pages)
             wantsPdf && !firstIsPdf -> wrapJpegsToPdf(pages)
             else -> pages.first()
         }
@@ -229,17 +242,70 @@ object EsclScanner {
         ScanResult(
             fileBytes = finalBytes,
             mimeType = finalMime,
-            pageCount = pages.size,
+            pageCount = countOutputPages(context, finalBytes, finalMime, pages.size),
             usedSource = source,
-            usedDpi = dpi
+            usedDpi = dpi,
+            rawPages = pages
         )
     }
 
+    private fun countOutputPages(context: Context?, bytes: ByteArray, mime: String, fallback: Int): Int {
+        if (mime != "application/pdf" || context == null) return fallback
+        return runCatching {
+            val tmp = File(context.cacheDir, "escl_count_tmp.pdf")
+            FileOutputStream(tmp).use { it.write(bytes) }
+            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { it.pageCount }
+            }
+        }.getOrDefault(fallback)
+    }
+
     /**
-     * Retries GET /NextDocument on HTTP 503 (Service Unavailable) or 202 (Accepted),
-     * fixing the verified Xerox AltaLink C8070 503 bug.
-     * Returns null when the machine reports 404/410 (no more pages in ADF).
+     * Merges multiple PDF payloads returned by eSCL (e.g. Xerox ADF Duplex) into one clean PDF.
      */
+    private fun mergeMultiplePdfs(context: Context?, pdfList: List<ByteArray>): ByteArray {
+        if (context == null) return pdfList.first()
+        val outPdf = PdfDocument()
+        var outNo = 1
+        try {
+            for ((idx, pdfBytes) in pdfList.withIndex()) {
+                val tmp = File(context.cacheDir, "escl_merge_$idx.pdf")
+                FileOutputStream(tmp).use { it.write(pdfBytes) }
+                runCatching {
+                    ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { renderer ->
+                            for (p in 0 until renderer.pageCount) {
+                                renderer.openPage(p).use { src ->
+                                    val w = src.width.coerceAtLeast(1)
+                                    val h = src.height.coerceAtLeast(1)
+                                    val bmp = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
+                                    bmp.eraseColor(Color.WHITE)
+                                    try {
+                                        src.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                        val info = PdfDocument.PageInfo.Builder(w, h, outNo++).create()
+                                        val dstPage = outPdf.startPage(info)
+                                        dstPage.canvas.drawColor(Color.WHITE)
+                                        dstPage.canvas.drawBitmap(bmp, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), null)
+                                        outPdf.finishPage(dstPage)
+                                    } finally {
+                                        bmp.recycle()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tmp.delete()
+            }
+            if (outNo == 1) return pdfList.first()
+            val out = ByteArrayOutputStream()
+            outPdf.writeTo(out)
+            return out.toByteArray()
+        } finally {
+            outPdf.close()
+        }
+    }
+
     private fun fetchNextDocumentWithRetry(docUrl: String, onProgress: (String) -> Unit): ByteArray? {
         val maxAttempts = 12
         for (attempt in 1..maxAttempts) {
@@ -247,12 +313,8 @@ object EsclScanner {
             try {
                 val code = getConn.responseCode
                 when {
-                    code in 200..299 -> {
-                        return getConn.inputStream.use { it.readBytes() }
-                    }
-                    code == 404 || code == 410 -> {
-                        return null // No more pages
-                    }
+                    code in 200..299 -> return getConn.inputStream.use { it.readBytes() }
+                    code == 404 || code == 410 -> return null
                     code == 503 || code == 202 -> {
                         if (attempt < maxAttempts) {
                             onProgress("الماكينة تجهّز الصورة... إعادة المحاولة ($attempt/$maxAttempts)")
@@ -262,9 +324,7 @@ object EsclScanner {
                             throw IllegalStateException("فشل استلام ملف السكان (HTTP $code) بعد $maxAttempts محاولات — الماكينة مشغولة")
                         }
                     }
-                    else -> {
-                        throw IllegalStateException("فشل استلام ملف السكان (HTTP $code)")
-                    }
+                    else -> throw IllegalStateException("فشل استلام ملف السكان (HTTP $code)")
                 }
             } finally {
                 getConn.disconnect()
@@ -273,7 +333,7 @@ object EsclScanner {
         return null
     }
 
-    private fun isPdfBytes(bytes: ByteArray): Boolean {
+    fun isPdfBytes(bytes: ByteArray): Boolean {
         return bytes.size > 5 &&
             bytes[0] == '%'.code.toByte() &&
             bytes[1] == 'P'.code.toByte() &&
@@ -286,6 +346,7 @@ object EsclScanner {
         try {
             var pageNo = 1
             for (imgBytes in jpegs) {
+                if (isPdfBytes(imgBytes)) continue
                 val bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size) ?: continue
                 try {
                     val isLandscape = bmp.width > bmp.height
@@ -318,7 +379,7 @@ object EsclScanner {
         return RectF(left, top, left + w, top + h)
     }
 
-    private fun buildScanSettingsXml(s: ScanSettings, source: String, dpi: Int): String {
+    private fun buildScanSettingsXml(s: ScanSettings, source: String, dpi: Int, requestFormat: String): String {
         val w = if (s.landscape) maxOf(s.widthUnits, s.heightUnits) else minOf(s.widthUnits, s.heightUnits)
         val h = if (s.landscape) minOf(s.widthUnits, s.heightUnits) else maxOf(s.widthUnits, s.heightUnits)
         val duplexTag = if (source == "Feeder" && s.duplex) "  <scan:Duplex>true</scan:Duplex>\n" else ""
@@ -334,7 +395,7 @@ object EsclScanner {
       <pwg:Height>$h</pwg:Height>
     </pwg:ScanRegion>
   </pwg:ScanRegions>
-  <pwg:DocumentFormat>${s.format}</pwg:DocumentFormat>
+  <pwg:DocumentFormat>$requestFormat</pwg:DocumentFormat>
   <scan:InputSource>$source</scan:InputSource>
 $duplexTag  <scan:ColorMode>${s.colorMode}</scan:ColorMode>
   <scan:XResolution>$dpi</scan:XResolution>
