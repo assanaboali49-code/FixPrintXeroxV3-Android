@@ -15,8 +15,10 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -28,7 +30,7 @@ data class ScanSettings(
     val colorMode: String = "RGB24",
     val format: String = "application/pdf",
     val duplex: Boolean = false,
-    val landscape: Boolean = false,
+    val landscape: Boolean = true,
     val widthUnits: Int = 2480,
     val heightUnits: Int = 3508
 )
@@ -42,7 +44,15 @@ data class ScanResult(
     val rawPages: List<ByteArray> = emptyList()
 )
 
+private data class ScannerCaps(
+    val version: String = "2.63",
+    val maxWidth: Int = 5102,
+    val maxHeight: Int = 3507
+)
+
 object EsclScanner {
+
+    private val capsCache = ConcurrentHashMap<String, ScannerCaps>()
 
     private val trustAllSslContext: SSLContext by lazy {
         val tm = arrayOf<TrustManager>(object : X509TrustManager {
@@ -83,6 +93,36 @@ object EsclScanner {
         return "http://$cleanIp/eSCL"
     }
 
+    private fun fetchScannerCaps(baseUrl: String): ScannerCaps {
+        capsCache[baseUrl]?.let { return it }
+        val xml = runCatching {
+            val conn = openConnection("$baseUrl/ScannerCapabilities", "GET", 5000)
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+
+        if (xml.isNullOrBlank()) return ScannerCaps()
+
+        val ver = Regex("""<pwg:Version>\s*([0-9.]+)\s*</pwg:Version>""")
+            .find(xml)?.groupValues?.get(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: "2.63"
+        val maxW = Regex("""<scan:Max(?:Physical)?Width>\s*(\d+)\s*</scan:Max(?:Physical)?Width>""")
+            .findAll(xml).mapNotNull { it.groupValues[1].toIntOrNull() }.minOrNull() ?: 5102
+        val maxH = Regex("""<scan:Max(?:Physical)?Height>\s*(\d+)\s*</scan:Max(?:Physical)?Height>""")
+            .findAll(xml).mapNotNull { it.groupValues[1].toIntOrNull() }.minOrNull() ?: 3507
+
+        val caps = ScannerCaps(
+            version = ver,
+            maxWidth = maxW.coerceAtLeast(1000),
+            maxHeight = maxH.coerceAtLeast(1000)
+        )
+        capsCache[baseUrl] = caps
+        return caps
+    }
+
     private fun fetchScannerStatusXml(baseUrl: String): String? {
         return runCatching {
             val conn = openConnection("$baseUrl/ScannerStatus", "GET", 5000)
@@ -105,11 +145,11 @@ object EsclScanner {
     }
 
     /**
-     * Waits briefly for Xerox eSCL firmware to release the previous scan lock
-     * before starting a new job (prevents HTTP 409 Conflict / 503 Busy on Glass page 2+).
+     * Waits for Xerox eSCL firmware to return to Idle before submitting a new job
+     * (prevents HTTP 409 Conflict / 503 Busy when adding page 2+ from the glass).
      */
     private fun waitUntilScannerIdle(baseUrl: String, onProgress: (String) -> Unit) {
-        val maxChecks = 10
+        val maxChecks = 12
         for (i in 1..maxChecks) {
             val xml = fetchScannerStatusXml(baseUrl) ?: return
             val isIdle = xml.contains("<pwg:State>Idle</pwg:State>", ignoreCase = true) ||
@@ -120,6 +160,11 @@ object EsclScanner {
         }
     }
 
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     fun scan(
         ip: String,
         settings: ScanSettings,
@@ -128,6 +173,7 @@ object EsclScanner {
     ): Result<ScanResult> = runCatching {
         val cleanIp = ip.trim()
         val baseUrl = resolveBaseUrl(cleanIp)
+        val caps = fetchScannerCaps(baseUrl)
 
         val resolvedSource = when (settings.sourceOption) {
             ScanSourceOption.ADF -> {
@@ -167,10 +213,11 @@ object EsclScanner {
             settings.format
         }
 
-        // First attempt: strict PWG standard <pwg:InputSource> (required by VersaLink C405/B405 & AltaLink)
+        // First attempt: exact ScannerCapabilities version (e.g. 2.63) + standard <pwg:InputSource>
         val firstTry = runScanJob(
             baseUrl = baseUrl,
             cleanIp = cleanIp,
+            caps = caps,
             settings = settings,
             source = resolvedSource,
             dpi = settings.dpi,
@@ -183,12 +230,13 @@ object EsclScanner {
 
         val firstErr = firstTry.exceptionOrNull()?.message.orEmpty()
 
-        // Fallback if an older firmware strictly rejects <pwg:InputSource> or <scan:DocumentFormatExt>
+        // Fallback if an older firmware rejects <pwg:InputSource> / <scan:DocumentFormatExt> / version 2.63
         if (firstErr.contains("400") || firstErr.contains("422") || firstErr.contains("500")) {
             onProgress("جاري إعادة المحاولة بصيغة eSCL البديلة...")
             val legacyTry = runScanJob(
                 baseUrl = baseUrl,
                 cleanIp = cleanIp,
+                caps = caps.copy(version = "2.0"),
                 settings = settings,
                 source = resolvedSource,
                 dpi = settings.dpi,
@@ -210,6 +258,7 @@ object EsclScanner {
             val platenTry = runScanJob(
                 baseUrl = baseUrl,
                 cleanIp = cleanIp,
+                caps = caps,
                 settings = settings,
                 source = "Platen",
                 dpi = settings.dpi,
@@ -227,6 +276,7 @@ object EsclScanner {
             return@runCatching runScanJob(
                 baseUrl = baseUrl,
                 cleanIp = cleanIp,
+                caps = caps,
                 settings = settings,
                 source = resolvedSource,
                 dpi = 300,
@@ -243,6 +293,7 @@ object EsclScanner {
     private fun runScanJob(
         baseUrl: String,
         cleanIp: String,
+        caps: ScannerCaps,
         settings: ScanSettings,
         source: String,
         dpi: Int,
@@ -252,11 +303,12 @@ object EsclScanner {
         onProgress: (String) -> Unit
     ): Result<ScanResult> = runCatching {
         val scheme = if (baseUrl.startsWith("https")) "https" else "http"
-        val xml = buildScanSettingsXml(settings, source, dpi, requestFormat, useLegacyScanNamespace)
+        val xml = buildScanSettingsXml(settings, caps, source, dpi, requestFormat, useLegacyScanNamespace)
 
         val jobUrl = createScanJobWithRetry(baseUrl, scheme, cleanIp, xml, onProgress)
 
         val pages = mutableListOf<ByteArray>()
+        var prevHash: String? = null
         try {
             val maxPages = if (source == "Feeder") 80 else 1
             for (pageIndex in 1..maxPages) {
@@ -267,22 +319,45 @@ object EsclScanner {
                         "جاري استلام الصفحة $pageIndex (${dpi} DPI)..."
                     }
                 )
-                val docBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
+                // Brief pacing so Xerox DADF clears the previous page buffer before NextDocument #2+
+                if (pageIndex > 1) Thread.sleep(500L)
+
+                var docBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
                 if (docBytes == null || docBytes.isEmpty()) break
+
+                // Guard against duplicate buffer frames returned by Single-Pass DADF timing glitches
+                var curHash = sha256Hex(docBytes)
+                if (pageIndex > 1 && curHash == prevHash) {
+                    onProgress("جاري انتظار تحديث الصفحة التالية من الفيدر...")
+                    Thread.sleep(900L)
+                    val retryBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
+                    if (retryBytes == null || retryBytes.isEmpty()) break
+                    val retryHash = sha256Hex(retryBytes)
+                    if (retryHash == prevHash) {
+                        // Exact same image returned twice — stop to avoid duplicating side 1
+                        break
+                    }
+                    docBytes = retryBytes
+                    curHash = retryHash
+                }
+
                 pages.add(docBytes)
+                prevHash = curHash
                 if (source != "Feeder") break
             }
         } finally {
+            // Give Xerox firmware a moment to register "Images Filed" before sending DELETE
+            // (prevents "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0").
+            runCatching { Thread.sleep(600L) }
             runCatching {
-                val delConn = openConnection(jobUrl, "DELETE", 5000)
+                val delConn = openConnection(jobUrl, "DELETE", 6000)
                 try {
                     delConn.responseCode
                 } finally {
                     delConn.disconnect()
                 }
             }
-            // Brief cooldown so Xerox releases the eSCL session cleanly before the next Platen page
-            runCatching { Thread.sleep(400L) }
+            runCatching { Thread.sleep(450L) }
         }
 
         if (pages.isEmpty()) {
@@ -412,12 +487,26 @@ object EsclScanner {
     private fun fetchNextDocumentWithRetry(docUrl: String, onProgress: (String) -> Unit): ByteArray? {
         val maxAttempts = 12
         for (attempt in 1..maxAttempts) {
-            val getConn = openConnection(docUrl, "GET", 60000)
+            val getConn = openConnection(docUrl, "GET", 60000).apply {
+                setRequestProperty("Connection", "close")
+            }
             try {
                 val code = getConn.responseCode
                 when {
                     code == 204 || code == 404 || code == 410 -> return null
-                    code in 200..299 -> return getConn.inputStream.use { it.readBytes() }
+                    code in 200..299 -> {
+                        val bytes = getConn.inputStream.use { input ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray()
+                        }
+                        return bytes
+                    }
                     code == 503 || code == 202 || code == 409 -> {
                         if (attempt < maxAttempts) {
                             onProgress("الماكينة تجهّز الصورة... إعادة المحاولة ($attempt/$maxAttempts)")
@@ -490,13 +579,18 @@ object EsclScanner {
 
     private fun buildScanSettingsXml(
         s: ScanSettings,
+        caps: ScannerCaps,
         source: String,
         dpi: Int,
         requestFormat: String,
         useLegacyScanNamespace: Boolean
     ): String {
-        val w = if (s.landscape) maxOf(s.widthUnits, s.heightUnits) else minOf(s.widthUnits, s.heightUnits)
-        val h = if (s.landscape) minOf(s.widthUnits, s.heightUnits) else maxOf(s.widthUnits, s.heightUnits)
+        val rawW = if (s.landscape) maxOf(s.widthUnits, s.heightUnits) else minOf(s.widthUnits, s.heightUnits)
+        val rawH = if (s.landscape) minOf(s.widthUnits, s.heightUnits) else maxOf(s.widthUnits, s.heightUnits)
+        // Clamp strictly within ScannerCapabilities physical bounds (fixes 3508 > 3507 and A3/Legal Portrait overflow!)
+        val w = rawW.coerceIn(300, caps.maxWidth)
+        val h = rawH.coerceIn(300, caps.maxHeight)
+
         val inputSourceTag = if (useLegacyScanNamespace) {
             "  <scan:InputSource>$source</scan:InputSource>\n"
         } else {
@@ -510,7 +604,7 @@ object EsclScanner {
         val duplexTag = if (source == "Feeder" && s.duplex) "  <scan:Duplex>true</scan:Duplex>\n" else ""
         return """<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
-  <pwg:Version>2.0</pwg:Version>
+  <pwg:Version>${caps.version}</pwg:Version>
   <pwg:ScanRegions>
     <pwg:ScanRegion>
       <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
