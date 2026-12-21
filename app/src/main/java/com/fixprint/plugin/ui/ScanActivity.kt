@@ -1,5 +1,6 @@
 package com.fixprint.plugin.ui
 
+import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,6 +13,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.view.Gravity
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -31,7 +33,6 @@ import com.fixprint.plugin.data.PrinterStore
 import com.fixprint.plugin.data.ScanSourceOption
 import com.fixprint.plugin.network.EsclScanner
 import com.fixprint.plugin.network.ScanSettings
-import com.google.android.material.card.MaterialCardView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,17 +55,17 @@ class ScanActivity : AppCompatActivity() {
     private var savedMime: String = "application/pdf"
     private var savedFileName: String = "XeroxScan.pdf"
     private var lastScannedBytes: ByteArray? = null
-    private var previewPdfFile: File? = null
-    private var previewPageCount: Int = 1
-    private var currentPreviewPage: Int = 0
+    private var collectedRawPages = mutableListOf<ByteArray>()
+    private var lastUsedSource: String = "Platen"
+    private var lastUsedDpi: Int = 300
+    private var lastScanSettings: ScanSettings? = null
+    private var lastPrinter: PrinterConfig? = null
+    private var lastBaseName: String = ""
     private var isScanning = false
+    private var popupDialog: AlertDialog? = null
 
-    private lateinit var cardPreview: MaterialCardView
-    private lateinit var tvPreviewTitle: TextView
-    private lateinit var ivPreview: ImageView
-    private lateinit var rowPager: LinearLayout
-    private lateinit var tvPageIndicator: TextView
     private lateinit var tvStatus: TextView
+    private lateinit var btnStart: Button
 
     private data class OrigSize(val label: String, val wUnits: Int, val hUnits: Int)
 
@@ -82,8 +83,8 @@ class ScanActivity : AppCompatActivity() {
             }
             if (ok) {
                 savedUri = destUri
-                Toast.makeText(this@ScanActivity, "تم حفظ الملف في المكان المختار بنجاح", Toast.LENGTH_LONG).show()
-                tvStatus.text = "تم الحفظ بنجاح في الفولدر الذي اخترته: $savedFileName"
+                Toast.makeText(this@ScanActivity, "تم الحفظ في الفولدر الذي اخترته بنجاح ✓", Toast.LENGTH_LONG).show()
+                tvStatus.text = "تم الحفظ في المكان الذي اخترته: $savedFileName"
             } else {
                 Toast.makeText(this@ScanActivity, "تعذر الحفظ في المسار المختار", Toast.LENGTH_LONG).show()
             }
@@ -112,19 +113,8 @@ class ScanActivity : AppCompatActivity() {
         val swDuplex = findViewById<SwitchCompat>(R.id.swScanDuplex)
         val swLandscape = findViewById<SwitchCompat>(R.id.swScanLandscape)
         val spOrigSize = findViewById<Spinner>(R.id.spScanOriginalSize)
-        val btnStart = findViewById<Button>(R.id.btnStartScan)
+        btnStart = findViewById(R.id.btnStartScan)
         tvStatus = findViewById(R.id.tvScanStatus)
-
-        cardPreview = findViewById(R.id.cardScanPreview)
-        tvPreviewTitle = findViewById(R.id.tvPreviewTitle)
-        ivPreview = findViewById(R.id.ivScanPreview)
-        rowPager = findViewById(R.id.rowPreviewPager)
-        tvPageIndicator = findViewById(R.id.tvPageIndicator)
-        val btnPrev = findViewById<Button>(R.id.btnPrevPage)
-        val btnNext = findViewById<Button>(R.id.btnNextPage)
-        val btnOpen = findViewById<Button>(R.id.btnOpenScan)
-        val btnSaveAs = findViewById<Button>(R.id.btnSaveAsScan)
-        val btnShare = findViewById<Button>(R.id.btnShareScan)
 
         spPrinter.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, printers.map { "${it.name} (${it.ip})" })
         val last = store.getLastSelectedDevice()
@@ -143,14 +133,14 @@ class ScanActivity : AppCompatActivity() {
 
         val dpis = listOf(150, 200, 300, 600)
         spDpi.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, dpis.map { "$it DPI" })
-        spDpi.setSelection(2) // Default 300 DPI
+        spDpi.setSelection(2)
 
         val colors = listOf("RGB24" to "ألوان (Color)", "Grayscale8" to "رمادي (Grayscale)", "BlackAndWhite1" to "أبيض وأسود (B&W)")
         spColor.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, colors.map { it.second })
 
         val sources = ScanSourceOption.values().toList()
         spSource.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sources.map { it.label })
-        spSource.setSelection(0) // Default AUTO
+        spSource.setSelection(0)
 
         val origSizes = listOf(
             OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3508),
@@ -160,19 +150,6 @@ class ScanActivity : AppCompatActivity() {
             OrigSize("Legal (21.6×35.6 سم)", 2550, 4200)
         )
         spOrigSize.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, origSizes.map { it.label })
-
-        btnPrev.setOnClickListener {
-            if (currentPreviewPage > 0) {
-                currentPreviewPage--
-                showPdfPreviewPage(currentPreviewPage)
-            }
-        }
-        btnNext.setOnClickListener {
-            if (currentPreviewPage < previewPageCount - 1) {
-                currentPreviewPage++
-                showPdfPreviewPage(currentPreviewPage)
-            }
-        }
 
         btnStart.setOnClickListener {
             if (isScanning) return@setOnClickListener
@@ -184,7 +161,10 @@ class ScanActivity : AppCompatActivity() {
             val baseName = etFileName.text.toString().trim().ifEmpty { generateUniqueBaseName() }
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
 
-            val settings = ScanSettings(
+            collectedRawPages.clear()
+            lastPrinter = printer
+            lastBaseName = baseName
+            lastScanSettings = ScanSettings(
                 sourceOption = chosenSource,
                 dpi = chosenDpi,
                 colorMode = colors[spColor.selectedItemPosition].first,
@@ -195,144 +175,260 @@ class ScanActivity : AppCompatActivity() {
                 heightUnits = chosenSize.hUnits
             )
 
-            isScanning = true
-            btnStart.isEnabled = false
-            cardPreview.visibility = View.GONE
-            tvStatus.text = "جاري تحضير السكان من ${printer.name}..."
-
-            scope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val scanResult = EsclScanner.scan(printer.ip, settings) { progressMsg ->
-                            runOnUiThread { tvStatus.text = progressMsg }
-                        }.getOrThrow()
-
-                        val ext = if (scanResult.mimeType == "application/pdf") "pdf" else "jpg"
-                        val uniqueName = buildUniqueFileName(baseName, ext)
-                        // Auto-save backup copy to Downloads/FixPrint so the file is never lost
-                        val uri = saveToDownloads(uniqueName, scanResult.mimeType, scanResult.fileBytes)
-                        Triple(uri, uniqueName, scanResult)
-                    }
-                }
-
-                isScanning = false
-                btnStart.isEnabled = true
-
-                val triple = res.getOrNull()
-                if (triple != null) {
-                    val (uri, fileName, scanResult) = triple
-                    savedUri = uri
-                    savedMime = scanResult.mimeType
-                    savedFileName = fileName
-                    lastScannedBytes = scanResult.fileBytes
-
-                    val srcArabic = if (scanResult.usedSource == "Feeder") "الفيدر" else "الزجاج"
-                    tvStatus.text = "تم السكان بنجاح (${scanResult.pageCount} صفحة • $srcArabic • ${scanResult.usedDpi} DPI) — نسخة احتياطية في Downloads/FixPrint/$fileName"
-                    tvPreviewTitle.text = "$fileName (${scanResult.pageCount} صفحة • ${scanResult.usedDpi} DPI)"
-                    renderPreview(scanResult.fileBytes, scanResult.mimeType)
-                    cardPreview.visibility = View.VISIBLE
-
-                    // Rotate filename automatically for next scan so it never overwrites
-                    etFileName.setText(generateUniqueBaseName())
-                    store.addJobLog("SCAN", printer.name, "$fileName (${scanResult.pageCount} ص • ${scanResult.usedDpi} DPI)", true)
-                } else {
-                    val msg = res.exceptionOrNull()?.message ?: "خطأ غير معروف"
-                    tvStatus.text = "فشل السكان: $msg"
-                    store.addJobLog("SCAN", printer.name, msg, false)
-                }
+            runScanStep(appendFromGlass = false) {
+                etFileName.setText(generateUniqueBaseName())
             }
-        }
-
-        btnOpen.setOnClickListener {
-            val uri = savedUri
-            if (uri == null) {
-                Toast.makeText(this, "اضغط «حفظ في مكان آخر» أولاً لفتح الملف", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            runCatching {
-                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, savedMime)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(Intent.createChooser(viewIntent, "فتح الملف باستخدام"))
-            }.onFailure {
-                Toast.makeText(this, "لم يتم العثور على تطبيق مناسب لفتح الملف", Toast.LENGTH_LONG).show()
-            }
-        }
-
-        btnSaveAs.setOnClickListener {
-            if (lastScannedBytes == null) return@setOnClickListener
-            saveAsLauncher.launch(savedFileName)
-        }
-
-        btnShare.setOnClickListener {
-            val uri = savedUri ?: return@setOnClickListener
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = savedMime
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(shareIntent, "مشاركة ملف السكان"))
         }
     }
 
-    private fun renderPreview(bytes: ByteArray, mime: String) {
-        currentPreviewPage = 0
+    private fun runScanStep(appendFromGlass: Boolean, onFirstSuccess: (() -> Unit)? = null) {
+        val printer = lastPrinter ?: return
+        val baseSettings = lastScanSettings ?: return
+        val settings = if (appendFromGlass) {
+            baseSettings.copy(sourceOption = ScanSourceOption.PLATEN, duplex = false, format = "image/jpeg")
+        } else {
+            baseSettings
+        }
+
+        isScanning = true
+        btnStart.isEnabled = false
+        popupDialog?.dismiss()
+        tvStatus.text = if (appendFromGlass) {
+            "جاري سحب الصفحة التالية (${collectedRawPages.size + 1}) من الزجاج..."
+        } else {
+            "جاري تحضير السكان من ${printer.name}..."
+        }
+
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val scanResult = EsclScanner.scan(printer.ip, settings, this@ScanActivity) { msg ->
+                        runOnUiThread { tvStatus.text = msg }
+                    }.getOrThrow()
+
+                    if (appendFromGlass) {
+                        collectedRawPages.addAll(scanResult.rawPages)
+                        val pdfBytes = EsclScanner.wrapJpegsToPdf(collectedRawPages)
+                        val uniqueName = buildUniqueFileName(lastBaseName, "pdf")
+                        val uri = saveToDownloads(uniqueName, "application/pdf", pdfBytes)
+                        Triple(uri, uniqueName, pdfBytes to "application/pdf") to collectedRawPages.size
+                    } else {
+                        lastUsedSource = scanResult.usedSource
+                        lastUsedDpi = scanResult.usedDpi
+                        collectedRawPages.clear()
+                        collectedRawPages.addAll(scanResult.rawPages)
+                        val ext = if (scanResult.mimeType == "application/pdf") "pdf" else "jpg"
+                        val uniqueName = buildUniqueFileName(lastBaseName, ext)
+                        val uri = saveToDownloads(uniqueName, scanResult.mimeType, scanResult.fileBytes)
+                        Triple(uri, uniqueName, scanResult.fileBytes to scanResult.mimeType) to scanResult.pageCount
+                    }
+                }
+            }
+
+            isScanning = false
+            btnStart.isEnabled = true
+
+            val pair = res.getOrNull()
+            if (pair != null) {
+                val (triple, totalPages) = pair
+                val (uri, fileName, dataPair) = triple
+                val (finalBytes, finalMime) = dataPair
+
+                savedUri = uri
+                savedMime = finalMime
+                savedFileName = fileName
+                lastScannedBytes = finalBytes
+
+                val srcAr = if (lastUsedSource == "Feeder") "الفيدر" else "الزجاج"
+                tvStatus.text = "تم السكان بنجاح ($totalPages صفحة • $srcAr • ${lastUsedDpi} DPI)"
+                if (!appendFromGlass) onFirstSuccess?.invoke()
+                store.addJobLog("SCAN", printer.name, "$fileName ($totalPages ص • ${lastUsedDpi} DPI)", true)
+
+                showScanPreviewPopup(fileName, finalBytes, finalMime, totalPages)
+            } else {
+                val msg = res.exceptionOrNull()?.message ?: "خطأ غير معروف"
+                tvStatus.text = "فشل السكان: $msg"
+                store.addJobLog("SCAN", printer.name, msg, false)
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("فشل السكان")
+                    .setMessage(msg)
+                    .setPositiveButton("حسناً", null)
+                    .show()
+            }
+        }
+    }
+
+    /**
+     * Unmissable Pop-up Dialog showing live preview, page switcher,
+     * Add Page from Glass (+), Direct Open, Save As (Choose Folder), and Share.
+     */
+    private fun showScanPreviewPopup(fileName: String, bytes: ByteArray, mime: String, pageCount: Int) {
+        popupDialog?.dismiss()
+        var currentPage = 0
+        var previewFile: File? = null
+        var actualCount = pageCount
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 24, 36, 20)
+        }
+
+        val info = TextView(this).apply {
+            text = "$fileName\n$pageCount صفحة • ${lastUsedDpi} DPI"
+            textSize = 13f
+            setPadding(0, 0, 0, 12)
+        }
+        root.addView(info)
+
+        val iv = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (260 * resources.displayMetrics.density).toInt()
+            )
+            setBackgroundColor(Color.parseColor("#CBD5E1"))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        root.addView(iv)
+
+        val pagerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = if (mime == "application/pdf" && pageCount > 1) View.VISIBLE else View.GONE
+        }
+        val tvPage = TextView(this).apply {
+            text = "1 / $pageCount"
+            textSize = 13f
+            setPadding(24, 0, 24, 0)
+        }
+
+        fun loadPdfPage(idx: Int) {
+            val f = previewFile ?: return
+            tvPage.text = "${idx + 1} / $actualCount"
+            scope.launch {
+                val bmp = withContext(Dispatchers.IO) {
+                    runCatching {
+                        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { r ->
+                                val safe = idx.coerceIn(0, (r.pageCount - 1).coerceAtLeast(0))
+                                r.openPage(safe).use { p ->
+                                    val s = 900f / maxOf(p.width, p.height).toFloat()
+                                    val out = Bitmap.createBitmap((p.width * s).toInt().coerceAtLeast(1), (p.height * s).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                                    out.eraseColor(Color.WHITE)
+                                    p.render(out, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    out
+                                }
+                            }
+                        }
+                    }.getOrNull()
+                }
+                if (bmp != null) iv.setImageBitmap(bmp)
+            }
+        }
+
+        val btnPrev = Button(this).apply {
+            text = "◀"
+            setOnClickListener {
+                if (currentPage > 0) {
+                    currentPage--
+                    loadPdfPage(currentPage)
+                }
+            }
+        }
+        val btnNext = Button(this).apply {
+            text = "▶"
+            setOnClickListener {
+                if (currentPage < actualCount - 1) {
+                    currentPage++
+                    loadPdfPage(currentPage)
+                }
+            }
+        }
+        pagerRow.addView(btnPrev)
+        pagerRow.addView(tvPage)
+        pagerRow.addView(btnNext)
+        root.addView(pagerRow)
+
         if (mime == "application/pdf") {
             scope.launch {
-                val count = withContext(Dispatchers.IO) {
+                val cnt = withContext(Dispatchers.IO) {
                     runCatching {
-                        val tmp = File(cacheDir, "scan_preview_last.pdf")
+                        val tmp = File(cacheDir, "popup_scan_preview.pdf")
                         FileOutputStream(tmp).use { it.write(bytes) }
-                        previewPdfFile = tmp
+                        previewFile = tmp
                         ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                             PdfRenderer(pfd).use { it.pageCount }
                         }
-                    }.getOrDefault(0)
+                    }.getOrDefault(pageCount)
                 }
-                if (count > 0) {
-                    previewPageCount = count
-                    rowPager.visibility = if (count > 1) View.VISIBLE else View.GONE
-                    showPdfPreviewPage(0)
-                } else {
-                    rowPager.visibility = View.GONE
-                    ivPreview.setImageBitmap(null)
-                }
+                actualCount = cnt
+                pagerRow.visibility = if (cnt > 1) View.VISIBLE else View.GONE
+                loadPdfPage(0)
             }
         } else {
-            previewPdfFile = null
-            previewPageCount = 1
-            rowPager.visibility = View.GONE
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            ivPreview.setImageBitmap(bmp)
+            iv.setImageBitmap(bmp)
+        }
+
+        // Action buttons right inside the popup!
+        val btnAddGlassPage = Button(this).apply {
+            text = "+ إضافة صفحة أخرى من الزجاج"
+            visibility = if (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN) View.VISIBLE else View.GONE
+            setOnClickListener {
+                popupDialog?.dismiss()
+                runScanStep(appendFromGlass = true)
+            }
+        }
+        val btnOpen = Button(this).apply {
+            text = "فتح الملف مباشرة"
+            setOnClickListener { openSavedFile() }
+        }
+        val btnSaveAs = Button(this).apply {
+            text = "حفظ في فولدر من اختياري"
+            setOnClickListener { saveAsLauncher.launch(savedFileName) }
+        }
+        val btnShare = Button(this).apply {
+            text = "مشاركة (واتساب / غيره)"
+            setOnClickListener { shareSavedFile() }
+        }
+        root.addView(btnAddGlassPage)
+        root.addView(btnOpen)
+        root.addView(btnSaveAs)
+        root.addView(btnShare)
+
+        popupDialog = AlertDialog.Builder(this)
+            .setTitle("معاينة السكان")
+            .setView(root)
+            .setNegativeButton("إغلاق", null)
+            .create()
+        popupDialog?.show()
+    }
+
+    private fun openSavedFile() {
+        val uri = savedUri
+        if (uri == null) {
+            Toast.makeText(this, "اضغط «حفظ في فولدر من اختياري» أولاً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, savedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(viewIntent, "فتح الملف باستخدام"))
+        }.onFailure {
+            Toast.makeText(this, "لم يتم العثور على تطبيق مناسب لفتح الملف", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun showPdfPreviewPage(pageIndex: Int) {
-        val file = previewPdfFile ?: return
-        tvPageIndicator.text = "${pageIndex + 1} / $previewPageCount"
-        scope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                runCatching {
-                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                        PdfRenderer(pfd).use { renderer ->
-                            val idx = pageIndex.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
-                            renderer.openPage(idx).use { page ->
-                                val scale = 900f / maxOf(page.width, page.height).toFloat()
-                                val w = (page.width * scale).toInt().coerceAtLeast(1)
-                                val h = (page.height * scale).toInt().coerceAtLeast(1)
-                                val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                out.eraseColor(Color.WHITE)
-                                page.render(out, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                out
-                            }
-                        }
-                    }
-                }.getOrNull()
-            }
-            if (bmp != null) ivPreview.setImageBitmap(bmp)
+    private fun shareSavedFile() {
+        val uri = savedUri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = savedMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        startActivity(Intent.createChooser(shareIntent, "مشاركة ملف السكان"))
     }
 
     override fun onSupportNavigateUp(): Boolean {
@@ -341,6 +437,7 @@ class ScanActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        popupDialog?.dismiss()
         scope.cancel()
         super.onDestroy()
     }
