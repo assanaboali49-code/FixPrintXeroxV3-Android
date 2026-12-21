@@ -51,6 +51,15 @@
             </LinearLayout>
 
             <Button
+                android:id="@+id/btnToggleDark"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:text="🌙"
+                android:textSize="16sp" />
+
+            <Button
                 android:id="@+id/btnOpenPrintSettings"
                 style="@style/Widget.MaterialComponents.Button.TextButton"
                 android:layout_width="wrap_content"
