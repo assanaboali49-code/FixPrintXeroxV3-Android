@@ -36,6 +36,16 @@ class CopyActivity : AppCompatActivity() {
     private var quantity = 1
     private var isCopying = false
 
+    private val collectedGlassPages = mutableListOf<ByteArray>()
+    private var activePrinter: PrinterConfig? = null
+    private var activeDuplex: CopyDuplexOption = CopyDuplexOption.ONE_TO_ONE
+    private var activePaper: PaperSizeOption = PaperSizeOption.A4
+    private var activeColor: Boolean = true
+    private var activeDpi: Int = 300
+    private var activeScanSettings: ScanSettings? = null
+    private lateinit var tvStatus: TextView
+    private lateinit var btnStart: Button
+
     private data class OrigSize(val label: String, val wUnits: Int, val hUnits: Int)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,8 +72,8 @@ class CopyActivity : AppCompatActivity() {
         val spDuplex = findViewById<Spinner>(R.id.spCopyDuplex)
         val spOrientation = findViewById<Spinner>(R.id.spCopyOrientation)
         val spOrigSize = findViewById<Spinner>(R.id.spCopyOriginalSize)
-        val btnStart = findViewById<Button>(R.id.btnStartCopy)
-        val tvStatus = findViewById<TextView>(R.id.tvCopyStatus)
+        btnStart = findViewById(R.id.btnStartCopy)
+        tvStatus = findViewById(R.id.tvCopyStatus)
 
         spPrinter.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, printers.map { "${it.name} (${it.ip})" })
         val last = store.getLastSelectedDevice()
@@ -104,7 +114,7 @@ class CopyActivity : AppCompatActivity() {
 
         val sources = ScanSourceOption.values().toList()
         spSource.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sources.map { it.label })
-        spSource.setSelection(0) // Default AUTO
+        spSource.setSelection(0)
 
         val duplexOptions = CopyDuplexOption.values().toList()
         spDuplex.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, duplexOptions.map { it.label })
@@ -122,89 +132,148 @@ class CopyActivity : AppCompatActivity() {
 
         btnStart.setOnClickListener {
             if (isCopying) return@setOnClickListener
-            val printer = printers[spPrinter.selectedItemPosition]
-            val duplexOpt = duplexOptions[spDuplex.selectedItemPosition]
-            val chosenDpi = dpis[spDpi.selectedItemPosition]
-            val chosenPaper = paperSizes[spOutputSize.selectedItemPosition]
+            collectedGlassPages.clear()
+            activePrinter = printers[spPrinter.selectedItemPosition]
+            activeDuplex = duplexOptions[spDuplex.selectedItemPosition]
+            activePaper = paperSizes[spOutputSize.selectedItemPosition]
+            activeColor = swColor.isChecked
+            activeDpi = dpis[spDpi.selectedItemPosition]
             val chosenOrig = origSizes[spOrigSize.selectedItemPosition]
             val chosenSource = sources[spSource.selectedItemPosition]
-            val isColor = swColor.isChecked
 
-            val scanSettings = ScanSettings(
+            activeScanSettings = ScanSettings(
                 sourceOption = chosenSource,
-                dpi = chosenDpi,
-                colorMode = if (isColor) "RGB24" else "Grayscale8",
-                format = "application/pdf",
-                duplex = duplexOpt.scanDuplex,
+                dpi = activeDpi,
+                colorMode = if (activeColor) "RGB24" else "Grayscale8",
+                format = "image/jpeg",
+                duplex = activeDuplex.scanDuplex,
                 landscape = orientations[spOrientation.selectedItemPosition].first,
                 widthUnits = chosenOrig.wUnits,
                 heightUnits = chosenOrig.hUnits
             )
 
-            isCopying = true
-            btnStart.isEnabled = false
-            tvStatus.text = "جاري سحب الأصل من ${printer.name}..."
+            scanNextCopyPage(appendFromGlass = false)
+        }
+    }
 
-            scope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val scanResult = EsclScanner.scan(printer.ip, scanSettings) { msg ->
-                            runOnUiThread { tvStatus.text = msg }
-                        }.getOrThrow()
+    private fun scanNextCopyPage(appendFromGlass: Boolean) {
+        val printer = activePrinter ?: return
+        val baseSettings = activeScanSettings ?: return
+        val settings = if (appendFromGlass) {
+            baseSettings.copy(sourceOption = ScanSourceOption.PLATEN, duplex = false, format = "image/jpeg")
+        } else {
+            baseSettings
+        }
 
-                        // Safety check: ensure we only print a real PDF/JPEG, never an error sheet!
-                        val printableBytes = if (scanResult.mimeType == "application/pdf") {
-                            scanResult.fileBytes
-                        } else {
-                            EsclScanner.wrapJpegsToPdf(listOf(scanResult.fileBytes))
-                        }
-                        if (!PrintSender.isPrintableDocument(printableBytes)) {
-                            throw IllegalStateException("المستند المسحوب غير صالح للطباعة — تم إيقاف الإرسال لتفادي ورقة خطأ.")
-                        }
+        isCopying = true
+        btnStart.isEnabled = false
+        tvStatus.text = if (appendFromGlass) {
+            "جاري سحب الصفحة التالية (${collectedGlassPages.size + 1}) من الزجاج..."
+        } else {
+            "جاري سحب الأصل من ${printer.name}..."
+        }
 
-                        runOnUiThread {
-                            tvStatus.text = "تم السحب (${scanResult.pageCount} صفحة) — جاري إرسال أمر الطباعة ($quantity نسخة)..."
-                        }
+        scope.launch {
+            val scanRes = withContext(Dispatchers.IO) {
+                EsclScanner.scan(printer.ip, settings, this@CopyActivity) { msg ->
+                    runOnUiThread { tvStatus.text = msg }
+                }
+            }
 
-                        val jobOpts = JobOptions(
-                            jobName = "FixPrint Copy",
-                            copies = quantity,
-                            color = isColor,
-                            duplexMode = duplexOpt.printDuplexMode,
-                            paperSize = chosenPaper,
-                            tray = printer.defaultTray,
-                            userCode = printer.userCode,
-                            dpi = scanResult.usedDpi
-                        )
-                        PrintSender.sendPdf(printer, printableBytes, jobOpts).getOrThrow()
-                        scanResult
+            isCopying = false
+            btnStart.isEnabled = true
+
+            val result = scanRes.getOrNull()
+            if (result == null) {
+                val err = scanRes.exceptionOrNull()?.message ?: "خطأ غير معروف"
+                tvStatus.text = "فشل التصوير: $err"
+                store.addJobLog("COPY", printer.name, err, false)
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("فشل التصوير (Copy)")
+                    .setMessage(err)
+                    .setPositiveButton("حسناً", null)
+                    .show()
+                return@launch
+            }
+
+            activeDpi = result.usedDpi
+            collectedGlassPages.addAll(result.rawPages)
+
+            // If scanned from Glass (Platen), ask user whether to add another page before printing!
+            if (result.usedSource == "Platen") {
+                tvStatus.text = "تم سحب ${collectedGlassPages.size} صفحة من الزجاج — اختر إضافة صفحة أو الطباعة."
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("تم سحب ${collectedGlassPages.size} صفحة من الزجاج")
+                    .setMessage("هل تريد قلب الورقة أو وضع صفحة تانية على الزجاج وإضافتها لنفس الأمر؟")
+                    .setPositiveButton("+ إضافة صفحة أخرى") { _, _ ->
+                        scanNextCopyPage(appendFromGlass = true)
                     }
-                }
+                    .setNeutralButton("إنهاء وطباعة ($quantity نسخة)") { _, _ ->
+                        printCollectedPages()
+                    }
+                    .setNegativeButton("إلغاء") { _, _ ->
+                        collectedGlassPages.clear()
+                        tvStatus.text = "تم إلغاء التصوير."
+                    }
+                    .setCancelable(false)
+                    .show()
+            } else {
+                printCollectedPages()
+            }
+        }
+    }
 
-                isCopying = false
-                btnStart.isEnabled = true
+    private fun printCollectedPages() {
+        val printer = activePrinter ?: return
+        if (collectedGlassPages.isEmpty()) return
 
-                val scanResult = res.getOrNull()
-                if (scanResult != null) {
-                    val srcArabic = if (scanResult.usedSource == "Feeder") "الفيدر" else "الزجاج"
-                    val msg = "تم التصوير بنجاح!\n${scanResult.pageCount} صفحة × $quantity نسخة • $srcArabic • ${scanResult.usedDpi} DPI"
-                    tvStatus.text = msg
-                    store.addJobLog("COPY", printer.name, "${scanResult.pageCount} ص × $quantity نسخة • ${duplexOpt.label}", true)
-                    AlertDialog.Builder(this@CopyActivity)
-                        .setTitle("تم إرسال الكوبي")
-                        .setMessage(msg)
-                        .setPositiveButton("حسناً", null)
-                        .show()
-                } else {
-                    val err = res.exceptionOrNull()?.message ?: "خطأ غير معروف"
-                    tvStatus.text = "فشل التصوير: $err"
-                    store.addJobLog("COPY", printer.name, err, false)
-                    AlertDialog.Builder(this@CopyActivity)
-                        .setTitle("فشل التصوير (Copy)")
-                        .setMessage(err)
-                        .setPositiveButton("حسناً", null)
-                        .show()
+        isCopying = true
+        btnStart.isEnabled = false
+        val totalPages = collectedGlassPages.size
+        tvStatus.text = "جاري تجهيز $totalPages صفحة وإرسالها للطباعة ($quantity نسخة)..."
+
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val printablePdf = EsclScanner.wrapJpegsToPdf(collectedGlassPages)
+                    if (!PrintSender.isPrintableDocument(printablePdf)) {
+                        throw IllegalStateException("المستند المسحوب غير صالح للطباعة — تم الإلغاء لتفادي ورقة خطأ.")
+                    }
+                    val jobOpts = JobOptions(
+                        jobName = "FixPrint Copy",
+                        copies = quantity,
+                        color = activeColor,
+                        duplexMode = activeDuplex.printDuplexMode,
+                        paperSize = activePaper,
+                        tray = printer.defaultTray,
+                        userCode = printer.userCode,
+                        dpi = activeDpi
+                    )
+                    PrintSender.sendPdf(printer, printablePdf, jobOpts).getOrThrow()
                 }
+            }
+
+            isCopying = false
+            btnStart.isEnabled = true
+
+            if (res.isSuccess) {
+                val msg = "تم التصوير بنجاح!\n$totalPages صفحة × $quantity نسخة • ${activeDuplex.label} • ${activeDpi} DPI"
+                tvStatus.text = msg
+                store.addJobLog("COPY", printer.name, "$totalPages ص × $quantity نسخة • ${activeDuplex.label}", true)
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("تم إرسال الكوبي ✓")
+                    .setMessage(msg)
+                    .setPositiveButton("حسناً", null)
+                    .show()
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "خطأ غير معروف"
+                tvStatus.text = "فشل الطباعة: $err"
+                store.addJobLog("COPY", printer.name, err, false)
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("فشل الطباعة (Copy)")
+                    .setMessage(err)
+                    .setPositiveButton("حسناً", null)
+                    .show()
             }
         }
     }
