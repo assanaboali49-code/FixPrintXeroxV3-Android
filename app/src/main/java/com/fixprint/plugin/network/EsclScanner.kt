@@ -309,6 +309,7 @@ object EsclScanner {
 
         val pages = mutableListOf<ByteArray>()
         var prevHash: String? = null
+        var jobCompletedNaturally = false
         try {
             val maxPages = if (source == "Feeder") 80 else 1
             for (pageIndex in 1..maxPages) {
@@ -323,7 +324,10 @@ object EsclScanner {
                 if (pageIndex > 1) Thread.sleep(500L)
 
                 var docBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
-                if (docBytes == null || docBytes.isEmpty()) break
+                if (docBytes == null || docBytes.isEmpty()) {
+                    jobCompletedNaturally = true
+                    break
+                }
 
                 // Guard against duplicate buffer frames returned by Single-Pass DADF timing glitches
                 var curHash = sha256Hex(docBytes)
@@ -331,7 +335,10 @@ object EsclScanner {
                     onProgress("جاري انتظار تحديث الصفحة التالية من الفيدر...")
                     Thread.sleep(900L)
                     val retryBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
-                    if (retryBytes == null || retryBytes.isEmpty()) break
+                    if (retryBytes == null || retryBytes.isEmpty()) {
+                        jobCompletedNaturally = true
+                        break
+                    }
                     val retryHash = sha256Hex(retryBytes)
                     if (retryHash == prevHash) {
                         // Exact same image returned twice — stop to avoid duplicating side 1
@@ -343,21 +350,41 @@ object EsclScanner {
 
                 pages.add(docBytes)
                 prevHash = curHash
-                if (source != "Feeder") break
-            }
-        } finally {
-            // Give Xerox firmware a moment to register "Images Filed" before sending DELETE
-            // (prevents "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0").
-            runCatching { Thread.sleep(600L) }
-            runCatching {
-                val delConn = openConnection(jobUrl, "DELETE", 6000)
-                try {
-                    delConn.responseCode
-                } finally {
-                    delConn.disconnect()
+                if (source != "Feeder") {
+                    // Drain NextDocument once more on Platen (expecting 404/204/410) so Xerox marks the job Completed
+                    // instead of aborting and printing "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0".
+                    runCatching {
+                        Thread.sleep(300L)
+                        val drainConn = openConnection("$jobUrl/NextDocument", "GET", 8000).apply {
+                            setRequestProperty("Connection", "close")
+                        }
+                        try {
+                            val drainCode = drainConn.responseCode
+                            if (drainCode == 204 || drainCode == 404 || drainCode == 410) {
+                                jobCompletedNaturally = true
+                            }
+                        } finally {
+                            drainConn.disconnect()
+                        }
+                    }
+                    break
                 }
             }
-            runCatching { Thread.sleep(450L) }
+        } finally {
+            // Only send DELETE if the job did NOT already finish naturally with 404/204/410.
+            // Sending DELETE after Platen transfer causes Xerox to log cancellation / Confirmation Report!
+            if (!jobCompletedNaturally) {
+                runCatching { Thread.sleep(400L) }
+                runCatching {
+                    val delConn = openConnection(jobUrl, "DELETE", 6000)
+                    try {
+                        delConn.responseCode
+                    } finally {
+                        delConn.disconnect()
+                    }
+                }
+            }
+            runCatching { Thread.sleep(400L) }
         }
 
         if (pages.isEmpty()) {
