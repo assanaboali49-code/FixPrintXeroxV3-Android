@@ -3,9 +3,12 @@ package com.fixprint.plugin.ui
 import android.app.AlertDialog
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -27,6 +30,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 class CopyActivity : AppCompatActivity() {
 
@@ -121,14 +126,29 @@ class CopyActivity : AppCompatActivity() {
 
         val orientations = listOf(false to "رأسي (Portrait)", true to "أفقي (Landscape)")
         spOrientation.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, orientations.map { it.second })
+        // Default Original orientation: Landscape (matches AltaLink/VersaLink 5102x3507 bounds)
+        spOrientation.setSelection(1)
 
         val origSizes = listOf(
-            OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3508),
-            OrigSize("A3 (29.7×42 سم)", 3508, 4960),
+            OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3507),
+            OrigSize("A3 (29.7×42 سم)", 3507, 4960),
             OrigSize("A5 (14.8×21 سم)", 1748, 2480),
             OrigSize("Letter (21.6×27.9 سم)", 2550, 3300)
         )
         spOrigSize.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, origSizes.map { it.label })
+
+        // Add compact One-Touch Preset bar right above the Start Copy button (no XML change needed!)
+        injectOneTouchBar(
+            anchor = btnStart,
+            tvQty = tvQty,
+            spOutputSize = spOutputSize,
+            spDpi = spDpi,
+            swColor = swColor,
+            spSource = spSource,
+            spDuplex = spDuplex,
+            spOrientation = spOrientation,
+            spOrigSize = spOrigSize
+        )
 
         btnStart.setOnClickListener {
             if (isCopying) return@setOnClickListener
@@ -154,6 +174,131 @@ class CopyActivity : AppCompatActivity() {
 
             scanNextCopyPage(appendFromGlass = false)
         }
+    }
+
+    private fun injectOneTouchBar(
+        anchor: Button,
+        tvQty: TextView,
+        spOutputSize: Spinner,
+        spDpi: Spinner,
+        swColor: SwitchCompat,
+        spSource: Spinner,
+        spDuplex: Spinner,
+        spOrientation: Spinner,
+        spOrigSize: Spinner
+    ) {
+        val parent = anchor.parent as? ViewGroup ?: return
+        val idx = parent.indexOfChild(anchor)
+        if (idx < 0) return
+
+        val prefs = getSharedPreferences("fixprint_onetouch", MODE_PRIVATE)
+        val key = "copy_presets"
+
+        fun loadPresets(): JSONArray {
+            val raw = prefs.getString(key, "[]") ?: "[]"
+            return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        }
+
+        fun savePresets(arr: JSONArray) {
+            prefs.edit().putString(key, arr.toString()).apply()
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * resources.displayMetrics.density).toInt()
+            }
+        }
+
+        val btnOneTouch = Button(this).apply {
+            text = "⚡ لمسة واحدة"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * resources.displayMetrics.density).toInt()
+            }
+            setOnClickListener {
+                val arr = loadPresets()
+                if (arr.length() == 0) {
+                    Toast.makeText(this@CopyActivity, "لا توجد قوالب محفوظة بعد — اضغط «حفظ كقالب»", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val names = Array(arr.length()) { i -> arr.getJSONObject(i).optString("name", "قالب ${i + 1}") }
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("قوالب الكوبي (لمسة واحدة)")
+                    .setItems(names) { _, which ->
+                        val obj = arr.getJSONObject(which)
+                        quantity = obj.optInt("qty", 1).coerceIn(1, 99)
+                        tvQty.text = quantity.toString()
+                        spOutputSize.setSelection(obj.optInt("outSize", 0).coerceIn(0, spOutputSize.count - 1))
+                        spDpi.setSelection(obj.optInt("dpi", 0).coerceIn(0, spDpi.count - 1))
+                        swColor.isChecked = obj.optBoolean("color", true)
+                        spSource.setSelection(obj.optInt("src", 0).coerceIn(0, spSource.count - 1))
+                        spDuplex.setSelection(obj.optInt("duplex", 0).coerceIn(0, spDuplex.count - 1))
+                        spOrientation.setSelection(obj.optInt("orient", 1).coerceIn(0, spOrientation.count - 1))
+                        spOrigSize.setSelection(obj.optInt("origSize", 0).coerceIn(0, spOrigSize.count - 1))
+                        Toast.makeText(this@CopyActivity, "تم تطبيق قالب: ${names[which]}", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNeutralButton("حذف قالب") { _, _ ->
+                        AlertDialog.Builder(this@CopyActivity)
+                            .setTitle("اختر القالب المراد حذفه")
+                            .setItems(names) { _, delIdx ->
+                                val next = JSONArray()
+                                for (i in 0 until arr.length()) {
+                                    if (i != delIdx) next.put(arr.getJSONObject(i))
+                                }
+                                savePresets(next)
+                                Toast.makeText(this@CopyActivity, "تم حذف القالب", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("إلغاء", null)
+                            .show()
+                    }
+                    .setNegativeButton("إغلاق", null)
+                    .show()
+            }
+        }
+
+        val btnSavePreset = Button(this).apply {
+            text = "💾 حفظ كقالب"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val input = EditText(this@CopyActivity).apply {
+                    hint = "مثلاً: تصوير وش وضهر 5 نسخ"
+                    setPadding(36, 28, 36, 28)
+                }
+                AlertDialog.Builder(this@CopyActivity)
+                    .setTitle("تسمية قالب لمسة واحدة")
+                    .setView(input)
+                    .setPositiveButton("حفظ") { _, _ ->
+                        val name = input.text.toString().trim().ifEmpty { "قالب كوبي" }
+                        val arr = loadPresets()
+                        arr.put(JSONObject().apply {
+                            put("name", name)
+                            put("qty", quantity)
+                            put("outSize", spOutputSize.selectedItemPosition)
+                            put("dpi", spDpi.selectedItemPosition)
+                            put("color", swColor.isChecked)
+                            put("src", spSource.selectedItemPosition)
+                            put("duplex", spDuplex.selectedItemPosition)
+                            put("orient", spOrientation.selectedItemPosition)
+                            put("origSize", spOrigSize.selectedItemPosition)
+                        })
+                        savePresets(arr)
+                        Toast.makeText(this@CopyActivity, "تم حفظ القالب: $name ✓", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+
+        row.addView(btnOneTouch)
+        row.addView(btnSavePreset)
+        parent.addView(row, idx)
     }
 
     private fun scanNextCopyPage(appendFromGlass: Boolean) {
@@ -199,7 +344,6 @@ class CopyActivity : AppCompatActivity() {
             activeDpi = result.usedDpi
             collectedGlassPages.addAll(result.rawPages)
 
-            // If scanned from Glass (Platen), ask user whether to add another page before printing!
             if (result.usedSource == "Platen") {
                 tvStatus.text = "تم سحب ${collectedGlassPages.size} صفحة من الزجاج — اختر إضافة صفحة أو الطباعة."
                 AlertDialog.Builder(this@CopyActivity)
