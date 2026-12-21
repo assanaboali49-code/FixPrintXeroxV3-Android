@@ -34,10 +34,6 @@ data class JobOptions(
 
 object PrintSender {
 
-    /**
-     * Validates that the payload is a real PDF or JPEG document (never an error HTML/XML/text)
-     * so we never accidentally waste paper printing fault sheets on port 9100.
-     */
     fun isPrintableDocument(bytes: ByteArray): Boolean {
         if (bytes.size <= 1024) return false
         val isPdf = bytes[0] == '%'.code.toByte() &&
@@ -63,7 +59,15 @@ object PrintSender {
             return Result.failure(IllegalStateException("الملف غير صالح للطباعة أو حجمه صغير جداً — تم الإلغاء لحماية الورق من تقارير الخطأ."))
         }
         return when (printer.protocol) {
-            PrintProtocol.RAW_9100_NO_PJL -> sendRaw9100Clean(printer, pdfBytes)
+            PrintProtocol.RAW_9100_NO_PJL -> {
+                // If user asked for Duplex or multiple copies, send a minimal Xerox-safe PJL header
+                // (NO RENDERMODE / CUSTOM tags that cause fault sheets).
+                if (options.duplexMode != 0 || options.copies > 1) {
+                    sendRaw9100MinimalPjl(printer, pdfBytes, options)
+                } else {
+                    sendRaw9100Clean(printer, pdfBytes)
+                }
+            }
             PrintProtocol.RAW_9100 -> sendRaw9100Pjl(printer, pdfBytes, options)
             PrintProtocol.IPP_631 -> sendIppPrintJobWithRetry(printer, pdfBytes, options)
         }
@@ -75,6 +79,36 @@ object PrintSender {
             socket.soTimeout = 45000
             socket.getOutputStream().use { out ->
                 out.write(pdfBytes)
+                out.flush()
+            }
+        }
+    }
+
+    private fun sendRaw9100MinimalPjl(printer: PrinterConfig, pdfBytes: ByteArray, options: JobOptions): Result<Unit> = runCatching {
+        val sb = StringBuilder()
+        sb.append("\u001b%-12345X@PJL\r\n")
+        sb.append("@PJL SET COPIES=").append(options.copies.coerceAtLeast(1)).append("\r\n")
+        when (options.duplexMode) {
+            1 -> {
+                sb.append("@PJL SET DUPLEX=ON\r\n")
+                sb.append("@PJL SET BINDING=LONGEDGE\r\n")
+            }
+            2 -> {
+                sb.append("@PJL SET DUPLEX=ON\r\n")
+                sb.append("@PJL SET BINDING=SHORTEDGE\r\n")
+            }
+        }
+        sb.append("@PJL ENTER LANGUAGE=PDF\r\n")
+        val header = sb.toString().toByteArray(StandardCharsets.US_ASCII)
+        val footer = "\u001b%-12345X@PJL EOJ\r\n\u001b%-12345X".toByteArray(StandardCharsets.US_ASCII)
+
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(printer.ip.trim(), printer.port), 7000)
+            socket.soTimeout = 45000
+            socket.getOutputStream().use { out ->
+                out.write(header)
+                out.write(pdfBytes)
+                out.write(footer)
                 out.flush()
             }
         }
@@ -126,7 +160,6 @@ object PrintSender {
             sb.append("@PJL SET MEDIASOURCE=").append(options.tray.pjlValue).append("\r\n")
         }
 
-        // Keep AltaLink/VersaLink safe from unsupported RENDERMODE PJL fault sheets
         if (!isXerox || printer.profile == PrinterProfile.XEROX_WORKCENTRE_78) {
             sb.append(if (options.color) "@PJL SET RENDERMODE=COLOR\r\n" else "@PJL SET RENDERMODE=GRAYSCALE\r\n")
         }
@@ -236,7 +269,6 @@ object PrintSender {
             options.paperSize.ippMedia
         }
         writeAttr(dos, 0x44, "media", media)
-        // RFC 8011 print-quality: 4 = normal (300 DPI), 5 = high (600 DPI)
         writeIntAttr(dos, 0x23, "print-quality", if (options.dpi >= 600) 5 else 4)
         dos.writeByte(0x03)
         dos.flush()
