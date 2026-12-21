@@ -15,6 +15,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -39,6 +40,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -116,6 +119,9 @@ class ScanActivity : AppCompatActivity() {
         btnStart = findViewById(R.id.btnStartScan)
         tvStatus = findViewById(R.id.tvScanStatus)
 
+        // Default Original orientation: Landscape (matches AltaLink/VersaLink 5102x3507 bounds)
+        swLandscape.isChecked = true
+
         spPrinter.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, printers.map { "${it.name} (${it.ip})" })
         val last = store.getLastSelectedDevice()
         spPrinter.setSelection(printers.indexOfFirst { it.id == last?.id }.coerceAtLeast(0))
@@ -143,13 +149,25 @@ class ScanActivity : AppCompatActivity() {
         spSource.setSelection(0)
 
         val origSizes = listOf(
-            OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3508),
-            OrigSize("A3 (29.7×42 سم)", 3508, 4960),
+            OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3507),
+            OrigSize("A3 (29.7×42 سم)", 3507, 4960),
             OrigSize("A5 (14.8×21 سم)", 1748, 2480),
             OrigSize("Letter (21.6×27.9 سم)", 2550, 3300),
             OrigSize("Legal (21.6×35.6 سم)", 2550, 4200)
         )
         spOrigSize.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, origSizes.map { it.label })
+
+        // Add compact One-Touch Preset bar right above the Start Scan button (no XML change needed!)
+        injectOneTouchBar(
+            anchor = btnStart,
+            spFormat = spFormat,
+            spDpi = spDpi,
+            spColor = spColor,
+            spSource = spSource,
+            swDuplex = swDuplex,
+            swLandscape = swLandscape,
+            spOrigSize = spOrigSize
+        )
 
         btnStart.setOnClickListener {
             if (isScanning) return@setOnClickListener
@@ -179,6 +197,127 @@ class ScanActivity : AppCompatActivity() {
                 etFileName.setText(generateUniqueBaseName())
             }
         }
+    }
+
+    private fun injectOneTouchBar(
+        anchor: Button,
+        spFormat: Spinner,
+        spDpi: Spinner,
+        spColor: Spinner,
+        spSource: Spinner,
+        swDuplex: SwitchCompat,
+        swLandscape: SwitchCompat,
+        spOrigSize: Spinner
+    ) {
+        val parent = anchor.parent as? ViewGroup ?: return
+        val idx = parent.indexOfChild(anchor)
+        if (idx < 0) return
+
+        val prefs = getSharedPreferences("fixprint_onetouch", MODE_PRIVATE)
+        val key = "scan_presets"
+
+        fun loadPresets(): JSONArray {
+            val raw = prefs.getString(key, "[]") ?: "[]"
+            return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        }
+
+        fun savePresets(arr: JSONArray) {
+            prefs.edit().putString(key, arr.toString()).apply()
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * resources.displayMetrics.density).toInt()
+            }
+        }
+
+        val btnOneTouch = Button(this).apply {
+            text = "⚡ لمسة واحدة"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * resources.displayMetrics.density).toInt()
+            }
+            setOnClickListener {
+                val arr = loadPresets()
+                if (arr.length() == 0) {
+                    Toast.makeText(this@ScanActivity, "لا توجد قوالب محفوظة بعد — اضغط «حفظ كقالب»", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val names = Array(arr.length()) { i -> arr.getJSONObject(i).optString("name", "قالب ${i + 1}") }
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("قوالب السكان (لمسة واحدة)")
+                    .setItems(names) { _, which ->
+                        val obj = arr.getJSONObject(which)
+                        spFormat.setSelection(obj.optInt("fmt", 0).coerceIn(0, spFormat.count - 1))
+                        spDpi.setSelection(obj.optInt("dpi", 2).coerceIn(0, spDpi.count - 1))
+                        spColor.setSelection(obj.optInt("color", 0).coerceIn(0, spColor.count - 1))
+                        spSource.setSelection(obj.optInt("src", 0).coerceIn(0, spSource.count - 1))
+                        spOrigSize.setSelection(obj.optInt("size", 0).coerceIn(0, spOrigSize.count - 1))
+                        swDuplex.isChecked = obj.optBoolean("duplex", false)
+                        swLandscape.isChecked = obj.optBoolean("landscape", true)
+                        Toast.makeText(this@ScanActivity, "تم تطبيق قالب: ${names[which]}", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNeutralButton("حذف قالب") { _, _ ->
+                        AlertDialog.Builder(this@ScanActivity)
+                            .setTitle("اختر القالب المراد حذفه")
+                            .setItems(names) { _, delIdx ->
+                                val next = JSONArray()
+                                for (i in 0 until arr.length()) {
+                                    if (i != delIdx) next.put(arr.getJSONObject(i))
+                                }
+                                savePresets(next)
+                                Toast.makeText(this@ScanActivity, "تم حذف القالب", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("إلغاء", null)
+                            .show()
+                    }
+                    .setNegativeButton("إغلاق", null)
+                    .show()
+            }
+        }
+
+        val btnSavePreset = Button(this).apply {
+            text = "💾 حفظ كقالب"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val input = EditText(this@ScanActivity).apply {
+                    hint = "مثلاً: عقد وش وضهر"
+                    setPadding(36, 28, 36, 28)
+                }
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("تسمية قالب لمسة واحدة")
+                    .setView(input)
+                    .setPositiveButton("حفظ") { _, _ ->
+                        val name = input.text.toString().trim().ifEmpty { "قالب سكان" }
+                        val arr = loadPresets()
+                        arr.put(JSONObject().apply {
+                            put("name", name)
+                            put("fmt", spFormat.selectedItemPosition)
+                            put("dpi", spDpi.selectedItemPosition)
+                            put("color", spColor.selectedItemPosition)
+                            put("src", spSource.selectedItemPosition)
+                            put("size", spOrigSize.selectedItemPosition)
+                            put("duplex", swDuplex.isChecked)
+                            put("landscape", swLandscape.isChecked)
+                        })
+                        savePresets(arr)
+                        Toast.makeText(this@ScanActivity, "تم حفظ القالب: $name ✓", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+
+        row.addView(btnOneTouch)
+        row.addView(btnSavePreset)
+        parent.addView(row, idx)
     }
 
     private fun runScanStep(appendFromGlass: Boolean, onFirstSuccess: (() -> Unit)? = null) {
@@ -258,10 +397,6 @@ class ScanActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Unmissable Pop-up Dialog showing live preview, page switcher,
-     * Add Page from Glass (+), Direct Open, Save As (Choose Folder), and Share.
-     */
     private fun showScanPreviewPopup(fileName: String, bytes: ByteArray, mime: String, pageCount: Int) {
         popupDialog?.dismiss()
         var currentPage = 0
@@ -303,7 +438,7 @@ class ScanActivity : AppCompatActivity() {
 
         fun loadPdfPage(idx: Int) {
             val f = previewFile ?: return
-            tvPage.text = "${idx + 1} / $actualCount"
+            tvPage.text = "${idx + 1} /$actualCount"
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
                     runCatching {
@@ -369,7 +504,6 @@ class ScanActivity : AppCompatActivity() {
             iv.setImageBitmap(bmp)
         }
 
-        // Action buttons right inside the popup!
         val btnAddGlassPage = Button(this).apply {
             text = "+ إضافة صفحة أخرى من الزجاج"
             visibility = if (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN) View.VISIBLE else View.GONE
