@@ -9,9 +9,13 @@ import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.fixprint.plugin.data.ScanSourceOption
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -165,6 +169,19 @@ object EsclScanner {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(8192)
+        BufferedInputStream(FileInputStream(file), 8192).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun scan(
         ip: String,
         settings: ScanSettings,
@@ -307,109 +324,136 @@ object EsclScanner {
 
         val jobUrl = createScanJobWithRetry(baseUrl, scheme, cleanIp, xml, onProgress)
 
-        val pages = mutableListOf<ByteArray>()
+        val baseCache = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        val tempDir = File(baseCache, "escl_pages_${System.currentTimeMillis()}").apply { mkdirs() }
+        val pageFiles = mutableListOf<File>()
         var prevHash: String? = null
         var jobCompletedNaturally = false
         try {
-            val maxPages = if (source == "Feeder") 120 else 1
-            for (pageIndex in 1..maxPages) {
-                onProgress(
-                    if (source == "Feeder" && settings.duplex) {
-                        "جاري استلام الصفحة $pageIndex (وش وضهر • ${dpi} DPI)..."
-                    } else {
-                        "جاري استلام الصفحة $pageIndex (${dpi} DPI)..."
+            try {
+                val maxPages = if (source == "Feeder") 120 else 1
+                for (pageIndex in 1..maxPages) {
+                    onProgress(
+                        if (source == "Feeder" && settings.duplex) {
+                            "جاري استلام الصفحة $pageIndex (وش وضهر • ${dpi} DPI)..."
+                        } else {
+                            "جاري استلام الصفحة $pageIndex (${dpi} DPI)..."
+                        }
+                    )
+                    // Light pacing so Xerox DADF clears the previous buffer without stalling large stacks
+                    if (pageIndex > 1) Thread.sleep(250L)
+
+                    var pageFile = File(tempDir, String.format(java.util.Locale.US, "page_%04d.bin", pageIndex))
+                    val gotPage = try {
+                        fetchNextDocumentToFileWithRetry("$jobUrl/NextDocument", pageFile, onProgress)
+                    } catch (e: Exception) {
+                        val savedCount = pageFiles.size
+                        throw IllegalStateException(
+                            "انقطع الاتصال عند الصفحة $pageIndex (تم استلام $savedCount صفحة قبل التوقف): ${e.message}",
+                            e
+                        )
                     }
-                )
-                // Brief pacing so Xerox DADF clears the previous page buffer before NextDocument #2+
-                if (pageIndex > 1) Thread.sleep(500L)
-
-                var docBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
-                if (docBytes == null || docBytes.isEmpty()) {
-                    jobCompletedNaturally = true
-                    break
-                }
-
-                // Guard against duplicate buffer frames returned by Single-Pass DADF timing glitches
-                var curHash = sha256Hex(docBytes)
-                if (pageIndex > 1 && curHash == prevHash) {
-                    onProgress("جاري انتظار تحديث الصفحة التالية من الفيدر...")
-                    Thread.sleep(900L)
-                    val retryBytes = fetchNextDocumentWithRetry("$jobUrl/NextDocument", onProgress)
-                    if (retryBytes == null || retryBytes.isEmpty()) {
+                    if (!gotPage || !pageFile.exists() || pageFile.length() == 0L) {
+                        runCatching { pageFile.delete() }
                         jobCompletedNaturally = true
                         break
                     }
-                    val retryHash = sha256Hex(retryBytes)
-                    if (retryHash == prevHash) {
-                        // Exact same image returned twice — stop to avoid duplicating side 1
+
+                    // Guard against duplicate buffer frames returned by Single-Pass DADF timing glitches
+                    var curHash = sha256Hex(pageFile)
+                    if (pageIndex > 1 && curHash == prevHash) {
+                        onProgress("جاري انتظار تحديث الصفحة التالية من الفيدر...")
+                        Thread.sleep(900L)
+                        val retryFile = File(tempDir, String.format(java.util.Locale.US, "page_%04d_r.bin", pageIndex))
+                        val gotRetry = fetchNextDocumentToFileWithRetry("$jobUrl/NextDocument", retryFile, onProgress)
+                        if (!gotRetry || !retryFile.exists() || retryFile.length() == 0L) {
+                            runCatching { pageFile.delete() }
+                            runCatching { retryFile.delete() }
+                            jobCompletedNaturally = true
+                            break
+                        }
+                        val retryHash = sha256Hex(retryFile)
+                        if (retryHash == prevHash) {
+                            runCatching { pageFile.delete() }
+                            runCatching { retryFile.delete() }
+                            break
+                        }
+                        runCatching { pageFile.delete() }
+                        pageFile = retryFile
+                        curHash = retryHash
+                    }
+
+                    pageFiles.add(pageFile)
+                    prevHash = curHash
+                    if (source != "Feeder") {
+                        // Drain NextDocument once more on Platen (expecting 404/204/410) so Xerox marks the job Completed
+                        // instead of aborting and printing "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0".
+                        runCatching {
+                            Thread.sleep(300L)
+                            val drainConn = openConnection("$jobUrl/NextDocument", "GET", 8000).apply {
+                                setRequestProperty("Connection", "close")
+                            }
+                            try {
+                                val drainCode = drainConn.responseCode
+                                if (drainCode == 204 || drainCode == 404 || drainCode == 410) {
+                                    jobCompletedNaturally = true
+                                }
+                            } finally {
+                                drainConn.disconnect()
+                            }
+                        }
                         break
                     }
-                    docBytes = retryBytes
-                    curHash = retryHash
                 }
-
-                pages.add(docBytes)
-                prevHash = curHash
-                if (source != "Feeder") {
-                    // Drain NextDocument once more on Platen (expecting 404/204/410) so Xerox marks the job Completed
-                    // instead of aborting and printing "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0".
+            } finally {
+                // Only send DELETE if the job did NOT already finish naturally with 404/204/410.
+                // Sending DELETE after Platen transfer causes Xerox to log cancellation / Confirmation Report!
+                if (!jobCompletedNaturally) {
+                    runCatching { Thread.sleep(400L) }
                     runCatching {
-                        Thread.sleep(300L)
-                        val drainConn = openConnection("$jobUrl/NextDocument", "GET", 8000).apply {
-                            setRequestProperty("Connection", "close")
-                        }
+                        val delConn = openConnection(jobUrl, "DELETE", 6000)
                         try {
-                            val drainCode = drainConn.responseCode
-                            if (drainCode == 204 || drainCode == 404 || drainCode == 410) {
-                                jobCompletedNaturally = true
-                            }
+                            delConn.responseCode
                         } finally {
-                            drainConn.disconnect()
+                            delConn.disconnect()
                         }
                     }
-                    break
                 }
-            }
-        } finally {
-            // Only send DELETE if the job did NOT already finish naturally with 404/204/410.
-            // Sending DELETE after Platen transfer causes Xerox to log cancellation / Confirmation Report!
-            if (!jobCompletedNaturally) {
                 runCatching { Thread.sleep(400L) }
-                runCatching {
-                    val delConn = openConnection(jobUrl, "DELETE", 6000)
-                    try {
-                        delConn.responseCode
-                    } finally {
-                        delConn.disconnect()
-                    }
-                }
             }
-            runCatching { Thread.sleep(400L) }
+
+            if (pageFiles.isEmpty()) {
+                throw IllegalStateException("No pages — السكان فارغ أو لم ترسل الماكينة أي صفحة")
+            }
+
+            val wantsPdf = settings.format == "application/pdf"
+            val firstIsPdf = isPdfFile(pageFiles.first())
+
+            val finalBytes = when {
+                wantsPdf && firstIsPdf && pageFiles.size == 1 -> pageFiles.first().readBytes()
+                wantsPdf && firstIsPdf && pageFiles.size > 1 -> mergeMultiplePdfs(context, pageFiles.map { it.readBytes() })
+                wantsPdf && !firstIsPdf -> wrapJpegsToPdfFiles(pageFiles, context)
+                else -> pageFiles.first().readBytes()
+            }
+            val finalMime = if (wantsPdf && isPdfBytes(finalBytes)) "application/pdf" else "image/jpeg"
+            // Keep rawPages only for Platen / small Feeder jobs (<= 15 pages) so large 40-100+ page scans don't double RAM
+            val rawPagesForUi = if (source != "Feeder" || pageFiles.size <= 15) {
+                pageFiles.map { it.readBytes() }
+            } else {
+                emptyList()
+            }
+
+            ScanResult(
+                fileBytes = finalBytes,
+                mimeType = finalMime,
+                pageCount = countOutputPages(context, finalBytes, finalMime, pageFiles.size),
+                usedSource = source,
+                usedDpi = dpi,
+                rawPages = rawPagesForUi
+            )
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
         }
-
-        if (pages.isEmpty()) {
-            throw IllegalStateException("No pages — السكان فارغ أو لم ترسل الماكينة أي صفحة")
-        }
-
-        val wantsPdf = settings.format == "application/pdf"
-        val firstIsPdf = isPdfBytes(pages.first())
-
-        val finalBytes = when {
-            wantsPdf && firstIsPdf && pages.size == 1 -> pages.first()
-            wantsPdf && firstIsPdf && pages.size > 1 -> mergeMultiplePdfs(context, pages)
-            wantsPdf && !firstIsPdf -> wrapJpegsToPdf(pages, context)
-            else -> pages.first()
-        }
-        val finalMime = if (wantsPdf && isPdfBytes(finalBytes)) "application/pdf" else "image/jpeg"
-
-        ScanResult(
-            fileBytes = finalBytes,
-            mimeType = finalMime,
-            pageCount = countOutputPages(context, finalBytes, finalMime, pages.size),
-            usedSource = source,
-            usedDpi = dpi,
-            rawPages = pages
-        )
     }
 
     private fun createScanJobWithRetry(
@@ -511,36 +555,47 @@ object EsclScanner {
         }
     }
 
-    private fun fetchNextDocumentWithRetry(docUrl: String, onProgress: (String) -> Unit): ByteArray? {
-        val maxAttempts = 25
-        for (attempt in 1..maxAttempts) {
+    private fun fetchNextDocumentToFileWithRetry(
+        docUrl: String,
+        targetFile: File,
+        onProgress: (String) -> Unit
+    ): Boolean {
+        val maxBusyAttempts = 40
+        val maxIoRetries = 5
+        var busyAttempt = 0
+        var ioRetries = 0
+        var forceCloseNext = false
+
+        while (true) {
             val getConn = openConnection(docUrl, "GET", 90000).apply {
-                setRequestProperty("Connection", "close")
+                setRequestProperty("Connection", if (forceCloseNext) "close" else "keep-alive")
             }
             try {
                 val code = getConn.responseCode
                 when {
-                    code == 204 || code == 404 || code == 410 -> return null
+                    code == 204 || code == 404 || code == 410 -> return false
                     code in 200..299 -> {
-                        val bytes = getConn.inputStream.use { input ->
-                            val out = ByteArrayOutputStream()
-                            val buf = ByteArray(32768)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                out.write(buf, 0, n)
+                        getConn.inputStream.use { input ->
+                            BufferedOutputStream(FileOutputStream(targetFile), 32768).use { out ->
+                                val buf = ByteArray(32768)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                }
+                                out.flush()
                             }
-                            out.toByteArray()
                         }
-                        return bytes
+                        return true
                     }
                     code == 503 || code == 202 || code == 409 -> {
-                        if (attempt < maxAttempts) {
-                            onProgress("الماكينة تجهّز الصورة... إعادة المحاولة ($attempt/$maxAttempts)")
+                        busyAttempt++
+                        if (busyAttempt < maxBusyAttempts) {
+                            onProgress("الماكينة تجهّز الصورة... إعادة المحاولة ($busyAttempt/$maxBusyAttempts)")
                             Thread.sleep(1500L)
                             continue
                         } else {
-                            throw IllegalStateException("فشل استلام ملف السكان (HTTP $code) بعد $maxAttempts محاولات — الماكينة مشغولة")
+                            throw IllegalStateException("فشل استلام ملف السكان (HTTP $code) بعد $maxBusyAttempts محاولات — الماكينة مشغولة")
                         }
                     }
                     else -> {
@@ -551,11 +606,31 @@ object EsclScanner {
                         throw IllegalStateException("فشل استلام ملف السكان (HTTP $code)$detail")
                     }
                 }
+            } catch (e: IOException) {
+                runCatching { targetFile.delete() }
+                ioRetries++
+                forceCloseNext = true
+                if (ioRetries <= maxIoRetries) {
+                    val waitMs = (1200L * ioRetries).coerceAtMost(5000L)
+                    onProgress("انقطاع مؤقت في الاتصال — إعادة محاولة استلام الصفحة ($ioRetries/$maxIoRetries)...")
+                    Thread.sleep(waitMs)
+                    continue
+                } else {
+                    throw IllegalStateException("تعذر استلام الصفحة بعد $maxIoRetries محاولات اتصال (${e.javaClass.simpleName}: ${e.message})", e)
+                }
             } finally {
                 getConn.disconnect()
             }
         }
-        return null
+    }
+
+    private fun isPdfFile(file: File): Boolean {
+        if (file.length() < 5) return false
+        return runCatching {
+            val header = ByteArray(5)
+            FileInputStream(file).use { it.read(header) }
+            isPdfBytes(header)
+        }.getOrDefault(false)
     }
 
     fun isPdfBytes(bytes: ByteArray): Boolean {
@@ -571,6 +646,145 @@ object EsclScanner {
      * Embeds the EXACT raw JPEG bytes from the Xerox scanner with ZERO decoding,
      * ZERO downscaling, and ZERO re-compression (fixes blurry/shaky 595x842 rasterization).
      */
+    fun wrapJpegsToPdfFiles(pageFiles: List<File>, context: Context? = null): ByteArray {
+        val validFiles = pageFiles.filter { it.exists() && it.length() > 0L }
+        if (validFiles.isEmpty()) throw IllegalStateException("لا توجد صور صالحة لتجميع PDF")
+
+        val tmpPdfFile = if (context != null) {
+            File(context.cacheDir, "escl_out_${System.currentTimeMillis()}.pdf")
+        } else {
+            null
+        }
+        val rawOut: java.io.OutputStream = if (tmpPdfFile != null) {
+            BufferedOutputStream(FileOutputStream(tmpPdfFile), 32768)
+        } else {
+            ByteArrayOutputStream()
+        }
+
+        val offsets = mutableListOf<Long>()
+        var written = 0L
+
+        fun writeAscii(text: String) {
+            val b = text.toByteArray(StandardCharsets.US_ASCII)
+            rawOut.write(b)
+            written += b.size
+        }
+
+        fun beginObj(id: Int) {
+            while (offsets.size <= id) offsets.add(0L)
+            offsets[id] = written
+            writeAscii("$id 0 obj\n")
+        }
+
+        writeAscii("%PDF-1.4\n")
+        val binHdr = byteArrayOf('%'.code.toByte(), 0xE2.toByte(), 0xE3.toByte(), 0xCF.toByte(), 0xD3.toByte(), '\n'.code.toByte())
+        rawOut.write(binHdr)
+        written += binHdr.size
+        beginObj(1)
+        writeAscii("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+        var nextId = 3
+        val pageSpecs = mutableListOf<Triple<File, IntArray, IntArray>>()
+        val pageObjIds = mutableListOf<Int>()
+
+        for (file in validFiles) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val imgW = if (bounds.outWidth > 0) bounds.outWidth else 2480
+            val imgH = if (bounds.outHeight > 0) bounds.outHeight else 3507
+            val imgId = nextId++
+            val contentId = nextId++
+            val pageId = nextId++
+            pageObjIds.add(pageId)
+            pageSpecs.add(Triple(file, intArrayOf(imgW, imgH), intArrayOf(imgId, contentId, pageId)))
+        }
+
+        val kids = pageObjIds.joinToString(" ") { "$it 0 R" }
+        beginObj(2)
+        writeAscii("<< /Type /Pages /Count ${pageObjIds.size} /Kids [ $kids ] >>\nendobj\n")
+
+        val copyBuf = ByteArray(32768)
+        for ((file, dims, ids) in pageSpecs) {
+            val imgW = dims[0]
+            val imgH = dims[1]
+            val imgId = ids[0]
+            val contentId = ids[1]
+            val pageId = ids[2]
+
+            val colorSpace = if (detectJpegComponentsFromFile(file) == 1) "/DeviceGray" else "/DeviceRGB"
+            val isLandscape = imgW > imgH
+            val pageW = if (isLandscape) 842.0 else 595.0
+            val pageH = if (isLandscape) 595.0 else 842.0
+            val scale = minOf(pageW / imgW.toDouble(), pageH / imgH.toDouble())
+            val drawW = imgW * scale
+            val drawH = imgH * scale
+            val offX = (pageW - drawW) / 2.0
+            val offY = (pageH - drawH) / 2.0
+
+            beginObj(imgId)
+            writeAscii(
+                "<< /Type /XObject /Subtype /Image /Width $imgW /Height $imgH " +
+                    "/ColorSpace $colorSpace /BitsPerComponent 8 /Filter /DCTDecode /Length ${file.length()} >>\nstream\n"
+            )
+            BufferedInputStream(FileInputStream(file), 32768).use { input ->
+                while (true) {
+                    val n = input.read(copyBuf)
+                    if (n < 0) break
+                    rawOut.write(copyBuf, 0, n)
+                    written += n
+                }
+            }
+            writeAscii("\nendstream\nendobj\n")
+
+            val contentStream = String.format(
+                java.util.Locale.US,
+                "q %.2f 0 0 %.2f %.2f %.2f cm /Im0 Do Q\n",
+                drawW, drawH, offX, offY
+            ).toByteArray(StandardCharsets.US_ASCII)
+
+            beginObj(contentId)
+            writeAscii("<< /Length ${contentStream.size} >>\nstream\n")
+            rawOut.write(contentStream)
+            written += contentStream.size
+            writeAscii("endstream\nendobj\n")
+
+            beginObj(pageId)
+            writeAscii(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW.toInt()} ${pageH.toInt()}] " +
+                    "/Resources << /XObject << /Im0 $imgId 0 R >> >> /Contents $contentId 0 R >>\nendobj\n"
+            )
+        }
+
+        val xrefOffset = written
+        writeAscii("xref\n0 ${offsets.size}\n")
+        writeAscii("0000000000 65535 f \n")
+        for (i in 1 until offsets.size) {
+            writeAscii(String.format(java.util.Locale.US, "%010d 00000 n \n", offsets[i]))
+        }
+        writeAscii(
+            "trailer\n<< /Size ${offsets.size} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n"
+        )
+        rawOut.flush()
+        rawOut.close()
+        return if (tmpPdfFile != null) {
+            try {
+                tmpPdfFile.readBytes()
+            } finally {
+                runCatching { tmpPdfFile.delete() }
+            }
+        } else {
+            (rawOut as ByteArrayOutputStream).toByteArray()
+        }
+    }
+
+    private fun detectJpegComponentsFromFile(file: File): Int {
+        return runCatching {
+            val head = ByteArray(minOf(file.length(), 65536L).toInt())
+            FileInputStream(file).use { it.read(head) }
+            detectJpegComponents(head)
+        }.getOrDefault(3)
+    }
+
     fun wrapJpegsToPdf(jpegs: List<ByteArray>, context: Context? = null): ByteArray {
         val validImages = mutableListOf<Triple<ByteArray, Int, Int>>()
         for (imgBytes in jpegs) {
