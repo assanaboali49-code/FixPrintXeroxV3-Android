@@ -362,10 +362,38 @@ class ScanActivity : AppCompatActivity() {
         }
 
         scope.launch {
+            var streamedJpgCount = 0
+            var firstStreamedJpgUri: Uri? = null
+            var firstStreamedJpgName: String? = null
+            var totalStreamedJpgBytes = 0L
+
             val res = try {
                 withContext(Dispatchers.IO) {
                 runCatching {
-                    val scanResult = EsclScanner.scan(printer.ip, settings, this@ScanActivity) { msg ->
+                    val isJpgMultiMode = !appendFromGlass && settings.format != "application/pdf"
+                    val cleanJpgBase = lastBaseName.removeSuffix(".pdf").removeSuffix(".jpg").removeSuffix(".jpeg")
+
+                    val scanResult = EsclScanner.scan(
+                        ip = printer.ip,
+                        settings = settings,
+                        context = this@ScanActivity,
+                        onSaveJpgPage = if (isJpgMultiMode) { pageIdx, pageFile, usedSource ->
+                            val fileName = if (usedSource == "Feeder") {
+                                String.format(Locale.US, "%s_%03d.jpg", cleanJpgBase, pageIdx)
+                            } else {
+                                buildUniqueFileName(cleanJpgBase, "jpg")
+                            }
+                            val saved = saveFileToDownloads(fileName, "image/jpeg", pageFile)
+                            if (saved != null) {
+                                streamedJpgCount++
+                                totalStreamedJpgBytes += pageFile.length()
+                                if (firstStreamedJpgUri == null) {
+                                    firstStreamedJpgUri = saved
+                                    firstStreamedJpgName = fileName
+                                }
+                            }
+                        } else null
+                    ) { msg ->
                         runOnUiThread { tvStatus.text = msg }
                     }.getOrThrow()
 
@@ -385,6 +413,13 @@ class ScanActivity : AppCompatActivity() {
                         val uniqueName = buildUniqueFileName(lastBaseName, "pdf")
                         val uri = saveToDownloads(uniqueName, "application/pdf", pdfBytes)
                         Triple(uri, uniqueName, pdfBytes to "application/pdf") to collectedRawPages.size
+                    } else if (isJpgMultiMode && streamedJpgCount > 0) {
+                        lastUsedSource = scanResult.usedSource
+                        lastUsedDpi = scanResult.usedDpi
+                        collectedRawPages.clear()
+                        collectedRawPages.addAll(scanResult.rawPages)
+                        val labelName = firstStreamedJpgName ?: buildUniqueFileName(cleanJpgBase, "jpg")
+                        Triple(firstStreamedJpgUri, labelName, scanResult.fileBytes to "image/jpeg") to streamedJpgCount
                     } else {
                         lastUsedSource = scanResult.usedSource
                         lastUsedDpi = scanResult.usedDpi
@@ -415,12 +450,17 @@ class ScanActivity : AppCompatActivity() {
                 lastScannedBytes = finalBytes
 
                 val srcAr = if (lastUsedSource == "Feeder") "الفيدر" else "الزجاج"
-                val sizeLabel = if (finalBytes.size >= 1024 * 1024) {
-                    String.format(Locale.US, "%.1f MB", finalBytes.size / (1024.0 * 1024.0))
+                val displayBytes = if (streamedJpgCount > 0) totalStreamedJpgBytes else finalBytes.size.toLong()
+                val sizeLabel = if (displayBytes >= 1024L * 1024L) {
+                    String.format(Locale.US, "%.1f MB", displayBytes / (1024.0 * 1024.0))
                 } else {
-                    "${(finalBytes.size / 1024).coerceAtLeast(1)} KB"
+                    "${(displayBytes / 1024L).coerceAtLeast(1)} KB"
                 }
-                tvStatus.text = "تم السكان بنجاح ($totalPages صفحة • $sizeLabel • $srcAr • ${lastUsedDpi} DPI)"
+                tvStatus.text = if (streamedJpgCount > 1) {
+                    "تم حفظ $streamedJpgCount صورة JPG مرقمة ($sizeLabel • $srcAr • ${lastUsedDpi} DPI)"
+                } else {
+                    "تم السكان بنجاح ($totalPages صفحة • $sizeLabel • $srcAr • ${lastUsedDpi} DPI)"
+                }
                 if (!appendFromGlass) onFirstSuccess?.invoke()
                 store.addJobLog("SCAN", printer.name, "$fileName ($totalPages ص • ${lastUsedDpi} DPI)", true)
 
@@ -631,6 +671,27 @@ class ScanActivity : AppCompatActivity() {
             "${cleanBase}_$stamp.$ext"
         }
     }
+
+    private fun saveFileToDownloads(fileName: String, mime: String, srcFile: File): Uri? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FixPrint")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return null
+            contentResolver.openOutputStream(uri)?.use { out ->
+                srcFile.inputStream().use { input -> input.copyTo(out, 32768) }
+            }
+            uri
+        } else {
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "FixPrint")
+            dir.mkdirs()
+            val file = File(dir, fileName)
+            srcFile.copyTo(file, overwrite = true)
+            Uri.fromFile(file)
+        }
+    }.getOrNull()
 
     private fun saveToDownloads(fileName: String, mime: String, bytes: ByteArray): Uri? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
