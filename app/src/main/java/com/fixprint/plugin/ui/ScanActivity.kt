@@ -587,7 +587,7 @@ class ScanActivity : AppCompatActivity() {
 
         val btnAddGlassPage = Button(this).apply {
             text = "+ إضافة صفحة أخرى من الزجاج"
-            visibility = if (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN) View.VISIBLE else View.GONE
+            visibility = if (lastScanSettings?.format == "application/pdf" && (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN)) View.VISIBLE else View.GONE
             setOnClickListener {
                 popupDialog?.dismiss()
                 runScanStep(appendFromGlass = true)
