@@ -157,6 +157,27 @@ class ScanActivity : AppCompatActivity() {
         )
         spOrigSize.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, origSizes.map { it.label })
 
+        // Add compact File Size option (Original vs Compressed PDF) right above Start Scan (no XML change needed!)
+        val uiPrefs = getSharedPreferences("fixprint_onetouch", MODE_PRIVATE)
+        val swCompressPdf = SwitchCompat(this).apply {
+            text = "حجم ملف PDF مضغوط (أصغر للمشاركة)"
+            textSize = 13f
+            isChecked = uiPrefs.getBoolean("compress_pdf", false)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * resources.displayMetrics.density).toInt()
+            }
+            setOnCheckedChangeListener { _, isChecked ->
+                uiPrefs.edit().putBoolean("compress_pdf", isChecked).apply()
+            }
+        }
+        (btnStart.parent as? ViewGroup)?.let { parent ->
+            val btnIdx = parent.indexOfChild(btnStart)
+            if (btnIdx >= 0) parent.addView(swCompressPdf, btnIdx)
+        }
+
         // Add compact One-Touch Preset bar right above the Start Scan button (no XML change needed!)
         injectOneTouchBar(
             anchor = btnStart,
@@ -190,7 +211,8 @@ class ScanActivity : AppCompatActivity() {
                 duplex = swDuplex.isChecked,
                 landscape = swLandscape.isChecked,
                 widthUnits = chosenSize.wUnits,
-                heightUnits = chosenSize.hUnits
+                heightUnits = chosenSize.hUnits,
+                compressPdf = swCompressPdf.isChecked
             )
 
             runScanStep(appendFromGlass = false) {
@@ -348,8 +370,18 @@ class ScanActivity : AppCompatActivity() {
                     }.getOrThrow()
 
                     if (appendFromGlass) {
-                        collectedRawPages.addAll(scanResult.rawPages)
-                        val pdfBytes = EsclScanner.wrapJpegsToPdf(collectedRawPages)
+                        val incoming = if (baseSettings.compressPdf) {
+                            scanResult.rawPages.map { EsclScanner.compressJpegBytes(it) }
+                        } else {
+                            scanResult.rawPages
+                        }
+                        collectedRawPages.addAll(incoming)
+                        val pdfPages = if (baseSettings.compressPdf) {
+                            collectedRawPages.map { EsclScanner.compressJpegBytes(it) }
+                        } else {
+                            collectedRawPages
+                        }
+                        val pdfBytes = EsclScanner.wrapJpegsToPdf(pdfPages, this@ScanActivity)
                         val uniqueName = buildUniqueFileName(lastBaseName, "pdf")
                         val uri = saveToDownloads(uniqueName, "application/pdf", pdfBytes)
                         Triple(uri, uniqueName, pdfBytes to "application/pdf") to collectedRawPages.size
@@ -383,7 +415,12 @@ class ScanActivity : AppCompatActivity() {
                 lastScannedBytes = finalBytes
 
                 val srcAr = if (lastUsedSource == "Feeder") "الفيدر" else "الزجاج"
-                tvStatus.text = "تم السكان بنجاح ($totalPages صفحة • $srcAr • ${lastUsedDpi} DPI)"
+                val sizeLabel = if (finalBytes.size >= 1024 * 1024) {
+                    String.format(Locale.US, "%.1f MB", finalBytes.size / (1024.0 * 1024.0))
+                } else {
+                    "${(finalBytes.size / 1024).coerceAtLeast(1)} KB"
+                }
+                tvStatus.text = "تم السكان بنجاح ($totalPages صفحة • $sizeLabel • $srcAr • ${lastUsedDpi} DPI)"
                 if (!appendFromGlass) onFirstSuccess?.invoke()
                 store.addJobLog("SCAN", printer.name, "$fileName ($totalPages ص • ${lastUsedDpi} DPI)", true)
 
