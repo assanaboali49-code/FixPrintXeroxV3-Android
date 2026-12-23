@@ -36,7 +36,8 @@ data class ScanSettings(
     val duplex: Boolean = false,
     val landscape: Boolean = true,
     val widthUnits: Int = 2480,
-    val heightUnits: Int = 3508
+    val heightUnits: Int = 3508,
+    val compressPdf: Boolean = false
 )
 
 data class ScanResult(
@@ -223,8 +224,9 @@ object EsclScanner {
         // Wait for scanner to be Idle (crucial for page 2+ on Platen / Glass)
         waitUntilScannerIdle(baseUrl, onProgress)
 
-        // Request image/jpeg internally for Feeder/Duplex/PDF jobs so we assemble a clean multi-page PDF locally.
-        val effectiveFormat = if (settings.format == "application/pdf" && (settings.duplex || resolvedSource == "Feeder")) {
+        // Always request image/jpeg internally when output is PDF (both Platen and Feeder)
+        // so Xerox never returns a blank/broken native PDF and "+ Add page from glass" stays pure JPEG.
+        val effectiveFormat = if (settings.format == "application/pdf") {
             "image/jpeg"
         } else {
             settings.format
@@ -465,6 +467,11 @@ object EsclScanner {
             val finalBytes = when {
                 wantsPdf && firstIsPdf && pageFiles.size == 1 -> pageFiles.first().readBytes()
                 wantsPdf && firstIsPdf && pageFiles.size > 1 -> mergeMultiplePdfs(context, pageFiles.map { it.readBytes() })
+                wantsPdf && !firstIsPdf && settings.compressPdf -> {
+                    onProgress("جاري ضغط الصفحات لتقليل حجم ملف PDF...")
+                    val compressedFiles = compressJpegFilesForPdf(pageFiles, tempDir)
+                    wrapJpegsToPdfFiles(compressedFiles, context)
+                }
                 wantsPdf && !firstIsPdf -> wrapJpegsToPdfFiles(pageFiles, context)
                 else -> pageFiles.first().readBytes()
             }
@@ -672,6 +679,102 @@ object EsclScanner {
             bytes[1] == 'P'.code.toByte() &&
             bytes[2] == 'D'.code.toByte() &&
             bytes[3] == 'F'.code.toByte()
+    }
+
+    private fun computeSampleSize(srcW: Int, srcH: Int, maxDim: Int): Int {
+        var sample = 1
+        while (maxOf(srcW / sample, srcH / sample) > maxDim * 2) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    /**
+     * Memory-safe JPEG compression for smaller shareable PDFs (targets ~1654px long edge, quality 65).
+     * Processes one page at a time to disk so 60-100+ page Feeder scans stay light on RAM.
+     */
+    private fun compressJpegFilesForPdf(
+        sourceFiles: List<File>,
+        tempDir: File,
+        maxDim: Int = 1654,
+        jpegQuality: Int = 65
+    ): List<File> {
+        val outFiles = mutableListOf<File>()
+        for ((idx, src) in sourceFiles.withIndex()) {
+            if (!src.exists() || src.length() == 0L) continue
+            val compressed = runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(src.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching src
+
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val decoded = BitmapFactory.decodeFile(src.absolutePath, decodeOpts) ?: return@runCatching src
+                val longEdge = maxOf(decoded.width, decoded.height)
+                val finalBmp = if (longEdge > maxDim) {
+                    val scale = maxDim.toFloat() / longEdge.toFloat()
+                    val tw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                    val th = (decoded.height * scale).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(decoded, tw, th, true).also {
+                        if (it !== decoded) decoded.recycle()
+                    }
+                } else {
+                    decoded
+                }
+                val dst = File(tempDir, String.format(java.util.Locale.US, "cmp_%04d.jpg", idx + 1))
+                try {
+                    BufferedOutputStream(FileOutputStream(dst), 16384).use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+                        out.flush()
+                    }
+                } finally {
+                    finalBmp.recycle()
+                }
+                if (dst.exists() && dst.length() in 1L until src.length()) dst else src
+            }.getOrDefault(src)
+            outFiles.add(compressed)
+        }
+        return if (outFiles.isNotEmpty()) outFiles else sourceFiles
+    }
+
+    fun compressJpegBytes(
+        jpegBytes: ByteArray,
+        maxDim: Int = 1654,
+        jpegQuality: Int = 65
+    ): ByteArray {
+        if (isPdfBytes(jpegBytes) || jpegBytes.size < 16) return jpegBytes
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return jpegBytes
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, decodeOpts) ?: return jpegBytes
+            val longEdge = maxOf(decoded.width, decoded.height)
+            val finalBmp = if (longEdge > maxDim) {
+                val scale = maxDim.toFloat() / longEdge.toFloat()
+                val tw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val th = (decoded.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, tw, th, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+            val baos = ByteArrayOutputStream()
+            try {
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
+            } finally {
+                finalBmp.recycle()
+            }
+            val result = baos.toByteArray()
+            if (result.isNotEmpty() && result.size < jpegBytes.size) result else jpegBytes
+        }.getOrDefault(jpegBytes)
     }
 
     /**
