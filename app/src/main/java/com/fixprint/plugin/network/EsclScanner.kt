@@ -1,467 +1,616 @@
-package com.fixprint.plugin.network
+package com.fixprint.plugin.ui
 
-import android.content.Context
+import android.app.AlertDialog
+import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.RectF
-import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
+import com.fixprint.plugin.R
+import com.fixprint.plugin.data.PrinterConfig
+import com.fixprint.plugin.data.PrinterStore
 import com.fixprint.plugin.data.ScanSourceOption
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
+import com.fixprint.plugin.network.EsclScanner
+import com.fixprint.plugin.network.ScanSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-data class ScanSettings(
-    val sourceOption: ScanSourceOption = ScanSourceOption.AUTO,
-    val dpi: Int = 300,
-    val colorMode: String = "RGB24",
-    val format: String = "application/pdf",
-    val duplex: Boolean = false,
-    val landscape: Boolean = true,
-    val widthUnits: Int = 2480,
-    val heightUnits: Int = 3508
-)
+class ScanActivity : AppCompatActivity() {
 
-data class ScanResult(
-    val fileBytes: ByteArray,
-    val mimeType: String,
-    val pageCount: Int,
-    val usedSource: String, // "Feeder" or "Platen"
-    val usedDpi: Int,
-    val rawPages: List<ByteArray> = emptyList()
-)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var store: PrinterStore
+    private var printers: List<PrinterConfig> = emptyList()
 
-private data class ScannerCaps(
-    val version: String = "2.63",
-    val maxWidth: Int = 5102,
-    val maxHeight: Int = 3507
-)
+    private var savedUri: Uri? = null
+    private var savedMime: String = "application/pdf"
+    private var savedFileName: String = "XeroxScan.pdf"
+    private var lastScannedBytes: ByteArray? = null
+    private var collectedRawPages = mutableListOf<ByteArray>()
+    private var lastUsedSource: String = "Platen"
+    private var lastUsedDpi: Int = 300
+    private var lastScanSettings: ScanSettings? = null
+    private var lastPrinter: PrinterConfig? = null
+    private var lastBaseName: String = ""
+    private var isScanning = false
+    private var popupDialog: AlertDialog? = null
 
-object EsclScanner {
+    private lateinit var tvStatus: TextView
+    private lateinit var btnStart: Button
 
-    private val capsCache = ConcurrentHashMap<String, ScannerCaps>()
+    private data class OrigSize(val label: String, val wUnits: Int, val hUnits: Int)
 
-    private val trustAllSslContext: SSLContext by lazy {
-        val tm = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
-        SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
-    }
-
-    private fun openConnection(urlStr: String, method: String, readTimeoutMs: Int = 25000): HttpURLConnection {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        if (conn is HttpsURLConnection) {
-            conn.sslSocketFactory = trustAllSslContext.socketFactory
-            conn.setHostnameVerifier { _, _ -> true }
-        }
-        conn.requestMethod = method
-        conn.connectTimeout = 7000
-        conn.readTimeout = readTimeoutMs
-        conn.instanceFollowRedirects = true
-        return conn
-    }
-
-    private fun resolveBaseUrl(ip: String): String {
-        val cleanIp = ip.trim()
-        val candidates = listOf("http://$cleanIp/eSCL", "https://$cleanIp/eSCL")
-        for (base in candidates) {
-            val ok = runCatching {
-                val conn = openConnection("$base/ScannerStatus", "GET", 5000)
-                try {
-                    conn.responseCode in 200..299
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrDefault(false)
-            if (ok) return base
-        }
-        return "http://$cleanIp/eSCL"
-    }
-
-    private fun fetchScannerCaps(baseUrl: String): ScannerCaps {
-        capsCache[baseUrl]?.let { return it }
-        val xml = runCatching {
-            val conn = openConnection("$baseUrl/ScannerCapabilities", "GET", 5000)
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
-            } finally {
-                conn.disconnect()
+    private val saveAsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { destUri: Uri? ->
+        val bytes = lastScannedBytes ?: return@registerForActivityResult
+        if (destUri == null) return@registerForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openOutputStream(destUri)?.use { it.write(bytes) }
+                        ?: throw IllegalStateException("تعذر الكتابة في المسار المحدد")
+                }.isSuccess
             }
-        }.getOrNull()
+            if (ok) {
+                savedUri = destUri
+                Toast.makeText(this@ScanActivity, "تم الحفظ في الفولدر الذي اخترته بنجاح ✓", Toast.LENGTH_LONG).show()
+                tvStatus.text = "تم الحفظ في المكان الذي اخترته: $savedFileName"
+            } else {
+                Toast.makeText(this@ScanActivity, "تعذر الحفظ في المسار المختار", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
-        if (xml.isNullOrBlank()) return ScannerCaps()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_scan)
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
 
-        val ver = Regex("""<pwg:Version>\s*([0-9.]+)\s*</pwg:Version>""")
-            .find(xml)?.groupValues?.get(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: "2.63"
-        val maxW = Regex("""<scan:Max(?:Physical)?Width>\s*(\d+)\s*</scan:Max(?:Physical)?Width>""")
-            .findAll(xml).mapNotNull { it.groupValues[1].toIntOrNull() }.minOrNull() ?: 5102
-        val maxH = Regex("""<scan:Max(?:Physical)?Height>\s*(\d+)\s*</scan:Max(?:Physical)?Height>""")
-            .findAll(xml).mapNotNull { it.groupValues[1].toIntOrNull() }.minOrNull() ?: 3507
+        store = PrinterStore(this)
+        printers = store.list()
+        if (printers.isEmpty()) {
+            Toast.makeText(this, "أضف ماكينة أولاً من الشاشة الرئيسية", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
 
-        val caps = ScannerCaps(
-            version = ver,
-            maxWidth = maxW.coerceAtLeast(1000),
-            maxHeight = maxH.coerceAtLeast(1000)
+        val spPrinter = findViewById<Spinner>(R.id.spScanPrinter)
+        val etFileName = findViewById<EditText>(R.id.etScanFileName)
+        val spFormat = findViewById<Spinner>(R.id.spScanFormat)
+        val spDpi = findViewById<Spinner>(R.id.spScanDpi)
+        val spColor = findViewById<Spinner>(R.id.spScanColor)
+        val spSource = findViewById<Spinner>(R.id.spScanSource)
+        val swDuplex = findViewById<SwitchCompat>(R.id.swScanDuplex)
+        val swLandscape = findViewById<SwitchCompat>(R.id.swScanLandscape)
+        val spOrigSize = findViewById<Spinner>(R.id.spScanOriginalSize)
+        btnStart = findViewById(R.id.btnStartScan)
+        tvStatus = findViewById(R.id.tvScanStatus)
+
+        // Default Original orientation: Landscape (matches AltaLink/VersaLink 5102x3507 bounds)
+        swLandscape.isChecked = true
+
+        spPrinter.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, printers.map { "${it.name} (${it.ip})" })
+        val last = store.getLastSelectedDevice()
+        spPrinter.setSelection(printers.indexOfFirst { it.id == last?.id }.coerceAtLeast(0))
+        spPrinter.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                store.setLastSelectedDevice(printers[pos].id)
+            }
+        }
+
+        etFileName.setText(generateUniqueBaseName())
+
+        val formats = listOf("application/pdf" to "PDF", "image/jpeg" to "JPG صورة")
+        spFormat.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, formats.map { it.second })
+
+        val dpis = listOf(150, 200, 300, 600)
+        spDpi.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, dpis.map { "$it DPI" })
+        spDpi.setSelection(2)
+
+        val colors = listOf("RGB24" to "ألوان (Color)", "Grayscale8" to "رمادي (Grayscale)", "BlackAndWhite1" to "أبيض وأسود (B&W)")
+        spColor.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, colors.map { it.second })
+
+        val sources = ScanSourceOption.values().toList()
+        spSource.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sources.map { it.label })
+        spSource.setSelection(0)
+
+        val origSizes = listOf(
+            OrigSize("تلقائي / A4 (21×29.7 سم)", 2480, 3507),
+            OrigSize("A3 (29.7×42 سم)", 3507, 4960),
+            OrigSize("A5 (14.8×21 سم)", 1748, 2480),
+            OrigSize("Letter (21.6×27.9 سم)", 2550, 3300),
+            OrigSize("Legal (21.6×35.6 سم)", 2550, 4200)
         )
-        capsCache[baseUrl] = caps
-        return caps
-    }
+        spOrigSize.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, origSizes.map { it.label })
 
-    private fun fetchScannerStatusXml(baseUrl: String): String? {
-        return runCatching {
-            val conn = openConnection("$baseUrl/ScannerStatus", "GET", 5000)
-            try {
-                if (conn.responseCode !in 200..299) return null
-                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull()
-    }
-
-    private fun queryAdfLoaded(baseUrl: String): Boolean? {
-        val xml = fetchScannerStatusXml(baseUrl) ?: return null
-        return when {
-            xml.contains("ScannerAdfLoaded", ignoreCase = true) -> true
-            xml.contains("ScannerAdfEmpty", ignoreCase = true) -> false
-            else -> null
-        }
-    }
-
-    /**
-     * Waits for Xerox eSCL firmware to return to Idle before submitting a new job
-     * (prevents HTTP 409 Conflict / 503 Busy when adding page 2+ from the glass).
-     */
-    private fun waitUntilScannerIdle(baseUrl: String, onProgress: (String) -> Unit) {
-        val maxChecks = 12
-        for (i in 1..maxChecks) {
-            val xml = fetchScannerStatusXml(baseUrl) ?: return
-            val isIdle = xml.contains("<pwg:State>Idle</pwg:State>", ignoreCase = true) ||
-                xml.contains(":State>Idle</", ignoreCase = true)
-            if (isIdle) return
-            if (i == 1) onProgress("في انتظار تجهيز السكانر للمهمة الجديدة...")
-            Thread.sleep(600L)
-        }
-    }
-
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun sha256Hex(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(8192)
-        BufferedInputStream(FileInputStream(file), 8192).use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    fun scan(
-        ip: String,
-        settings: ScanSettings,
-        context: Context? = null,
-        onProgress: (String) -> Unit = {}
-    ): Result<ScanResult> = runCatching {
-        val cleanIp = ip.trim()
-        val baseUrl = resolveBaseUrl(cleanIp)
-        val caps = fetchScannerCaps(baseUrl)
-
-        val resolvedSource = when (settings.sourceOption) {
-            ScanSourceOption.ADF -> {
-                onProgress("جاري السحب من الفيدر (ADF)...")
-                "Feeder"
-            }
-            ScanSourceOption.PLATEN -> {
-                onProgress("جاري السحب من الزجاج (Platen)...")
-                "Platen"
-            }
-            ScanSourceOption.AUTO -> {
-                onProgress("جاري فحص حالة الفيدر والزجاج...")
-                when (queryAdfLoaded(baseUrl)) {
-                    true -> {
-                        onProgress("تم اكتشاف ورق في الفيدر — جاري السحب من الفيدر...")
-                        "Feeder"
-                    }
-                    false -> {
-                        onProgress("الفيدر فاضي — جاري السحب من الزجاج...")
-                        "Platen"
-                    }
-                    null -> {
-                        onProgress("جاري تجربة الفيدر أولاً ثم الزجاج تلقائياً...")
-                        "Feeder"
-                    }
-                }
-            }
-        }
-
-        // Wait for scanner to be Idle (crucial for page 2+ on Platen / Glass)
-        waitUntilScannerIdle(baseUrl, onProgress)
-
-        // Request image/jpeg internally for Feeder/Duplex/PDF jobs so we assemble a clean multi-page PDF locally.
-        val effectiveFormat = if (settings.format == "application/pdf" && (settings.duplex || resolvedSource == "Feeder")) {
-            "image/jpeg"
-        } else {
-            settings.format
-        }
-
-        // Track whether the Feeder actually delivered at least one page so we never overwrite a partial/active Feeder job with Platen
-        var feederDeliveredAnyPage = false
-
-        // First attempt: exact ScannerCapabilities version (e.g. 2.63) + standard <pwg:InputSource>
-        val firstTry = runScanJob(
-            baseUrl = baseUrl,
-            cleanIp = cleanIp,
-            caps = caps,
-            settings = settings,
-            source = resolvedSource,
-            dpi = settings.dpi,
-            requestFormat = effectiveFormat,
-            useLegacyScanNamespace = false,
-            context = context,
-            onProgress = onProgress,
-            onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
+        // Add compact One-Touch Preset bar right above the Start Scan button (no XML change needed!)
+        injectOneTouchBar(
+            anchor = btnStart,
+            spFormat = spFormat,
+            spDpi = spDpi,
+            spColor = spColor,
+            spSource = spSource,
+            swDuplex = swDuplex,
+            swLandscape = swLandscape,
+            spOrigSize = spOrigSize
         )
-        if (firstTry.isSuccess) return@runCatching firstTry.getOrThrow()
 
-        val firstErr = firstTry.exceptionOrNull()?.message.orEmpty()
+        btnStart.setOnClickListener {
+            if (isScanning) return@setOnClickListener
+            val printer = printers[spPrinter.selectedItemPosition]
+            val fmt = formats[spFormat.selectedItemPosition].first
+            val chosenSize = origSizes[spOrigSize.selectedItemPosition]
+            val chosenSource = sources[spSource.selectedItemPosition]
+            val chosenDpi = dpis[spDpi.selectedItemPosition]
+            val baseName = etFileName.text.toString().trim().ifEmpty { generateUniqueBaseName() }
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
 
-        // Fallback for BlackAndWhite1 + JPEG returning HTTP 500/400/422 on many Xerox firmwares
-        if (settings.colorMode == "BlackAndWhite1" &&
-            !feederDeliveredAnyPage &&
-            (firstErr.contains("500") || firstErr.contains("400") || firstErr.contains("422"))
-        ) {
-            onProgress("الموديل رفض وضع أبيض وأسود — جاري التحويل التلقائي إلى رمادي (Grayscale)...")
-            val grayTry = runScanJob(
-                baseUrl = baseUrl,
-                cleanIp = cleanIp,
-                caps = caps,
-                settings = settings.copy(colorMode = "Grayscale8"),
-                source = resolvedSource,
-                dpi = settings.dpi,
-                requestFormat = effectiveFormat,
-                useLegacyScanNamespace = false,
-                context = context,
-                onProgress = onProgress,
-                onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
+            collectedRawPages.clear()
+            lastPrinter = printer
+            lastBaseName = baseName
+            lastScanSettings = ScanSettings(
+                sourceOption = chosenSource,
+                dpi = chosenDpi,
+                colorMode = colors[spColor.selectedItemPosition].first,
+                format = fmt,
+                duplex = swDuplex.isChecked,
+                landscape = swLandscape.isChecked,
+                widthUnits = chosenSize.wUnits,
+                heightUnits = chosenSize.hUnits
             )
-            if (grayTry.isSuccess) return@runCatching grayTry.getOrThrow()
-        }
 
-        // Fallback if an older firmware rejects <pwg:InputSource> / <scan:DocumentFormatExt> / version 2.63
-        if (!feederDeliveredAnyPage &&
-            (firstErr.contains("400") || firstErr.contains("422") || firstErr.contains("500"))
-        ) {
-            onProgress("جاري إعادة المحاولة بصيغة eSCL البديلة...")
-            val legacyTry = runScanJob(
-                baseUrl = baseUrl,
-                cleanIp = cleanIp,
-                caps = caps.copy(version = "2.0"),
-                settings = settings,
-                source = resolvedSource,
-                dpi = settings.dpi,
-                requestFormat = effectiveFormat,
-                useLegacyScanNamespace = true,
-                context = context,
-                onProgress = onProgress,
-                onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
-            )
-            if (legacyTry.isSuccess) return@runCatching legacyTry.getOrThrow()
+            runScanStep(appendFromGlass = false) {
+                etFileName.setText(generateUniqueBaseName())
+            }
         }
-
-        // If AUTO tried Feeder and it failed BEFORE pulling any page (empty or conflicted), fall back to Platen automatically
-        if (settings.sourceOption == ScanSourceOption.AUTO && resolvedSource == "Feeder" &&
-            !feederDeliveredAnyPage &&
-            !firstErr.contains("انقطع الاتصال") &&
-            (firstErr.contains("409") || firstErr.contains("404") || firstErr.contains("فارغ") || firstErr.contains("No pages"))
-        ) {
-            onProgress("الفيدر فاضي — تم التحويل تلقائياً إلى الزجاج...")
-            waitUntilScannerIdle(baseUrl, onProgress)
-            val platenFmt = if (settings.format == "application/pdf") "image/jpeg" else settings.format
-            val platenTry = runScanJob(
-                baseUrl = baseUrl,
-                cleanIp = cleanIp,
-                caps = caps,
-                settings = settings,
-                source = "Platen",
-                dpi = settings.dpi,
-                requestFormat = platenFmt,
-                useLegacyScanNamespace = false,
-                context = context,
-                onProgress = onProgress
-            )
-            if (platenTry.isSuccess) return@runCatching platenTry.getOrThrow()
-        }
-
-        // If 600 DPI was rejected by model firmware, gracefully retry at 300 DPI
-        if (settings.dpi > 300 && (firstErr.contains("400") || firstErr.contains("422") || firstErr.contains("500"))) {
-            onProgress("الموديل رفض دقة ${settings.dpi} DPI — جاري إعادة المحاولة على 300 DPI...")
-            return@runCatching runScanJob(
-                baseUrl = baseUrl,
-                cleanIp = cleanIp,
-                caps = caps,
-                settings = settings,
-                source = resolvedSource,
-                dpi = 300,
-                requestFormat = effectiveFormat,
-                useLegacyScanNamespace = false,
-                context = context,
-                onProgress = onProgress
-            ).getOrThrow()
-        }
-
-        throw firstTry.exceptionOrNull() ?: IllegalStateException("فشل السكان")
     }
 
-    private fun runScanJob(
-        baseUrl: String,
-        cleanIp: String,
-        caps: ScannerCaps,
-        settings: ScanSettings,
-        source: String,
-        dpi: Int,
-        requestFormat: String,
-        useLegacyScanNamespace: Boolean,
-        context: Context?,
-        onProgress: (String) -> Unit,
-        onPageReceived: (() -> Unit)? = null
-    ): Result<ScanResult> = runCatching {
-        val scheme = if (baseUrl.startsWith("https")) "https" else "http"
-        val xml = buildScanSettingsXml(settings, caps, source, dpi, requestFormat, useLegacyScanNamespace)
+    private fun injectOneTouchBar(
+        anchor: Button,
+        spFormat: Spinner,
+        spDpi: Spinner,
+        spColor: Spinner,
+        spSource: Spinner,
+        swDuplex: SwitchCompat,
+        swLandscape: SwitchCompat,
+        spOrigSize: Spinner
+    ) {
+        val parent = anchor.parent as? ViewGroup ?: return
+        val idx = parent.indexOfChild(anchor)
+        if (idx < 0) return
 
-        val jobUrl = createScanJobWithRetry(baseUrl, scheme, cleanIp, xml, onProgress)
+        val prefs = getSharedPreferences("fixprint_onetouch", MODE_PRIVATE)
+        val key = "scan_presets"
 
-        val baseCache = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
-        val tempDir = File(baseCache, "escl_pages_${System.currentTimeMillis()}").apply { mkdirs() }
-        val pageFiles = mutableListOf<File>()
-        var prevHash: String? = null
-        var jobCompletedNaturally = false
-        try {
-            try {
-                val maxPages = if (source == "Feeder") 120 else 1
-                for (pageIndex in 1..maxPages) {
-                    onProgress(
-                        if (source == "Feeder" && settings.duplex) {
-                            "جاري استلام الصفحة $pageIndex (وش وضهر • ${dpi} DPI)..."
-                        } else {
-                            "جاري استلام الصفحة $pageIndex (${dpi} DPI)..."
-                        }
-                    )
-                    // Light pacing so Xerox DADF clears the previous buffer without stalling large stacks
-                    if (pageIndex > 1) Thread.sleep(250L)
+        fun loadPresets(): JSONArray {
+            val raw = prefs.getString(key, "[]") ?: "[]"
+            return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        }
 
-                    var pageFile = File(tempDir, String.format(java.util.Locale.US, "page_%04d.bin", pageIndex))
-                    val gotPage = try {
-                        fetchNextDocumentToFileWithRetry("$jobUrl/NextDocument", pageFile, onProgress)
-                    } catch (e: Exception) {
-                        val savedCount = pageFiles.size
-                        throw IllegalStateException(
-                            "انقطع الاتصال عند الصفحة $pageIndex (تم استلام $savedCount صفحة قبل التوقف): ${e.message}",
-                            e
-                        )
+        fun savePresets(arr: JSONArray) {
+            prefs.edit().putString(key, arr.toString()).apply()
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * resources.displayMetrics.density).toInt()
+            }
+        }
+
+        val btnOneTouch = Button(this).apply {
+            text = "⚡ لمسة واحدة"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * resources.displayMetrics.density).toInt()
+            }
+            setOnClickListener {
+                val arr = loadPresets()
+                if (arr.length() == 0) {
+                    Toast.makeText(this@ScanActivity, "لا توجد قوالب محفوظة بعد — اضغط «حفظ كقالب»", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val names = Array(arr.length()) { i -> arr.getJSONObject(i).optString("name", "قالب ${i + 1}") }
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("قوالب السكان (لمسة واحدة)")
+                    .setItems(names) { _, which ->
+                        val obj = arr.getJSONObject(which)
+                        spFormat.setSelection(obj.optInt("fmt", 0).coerceIn(0, spFormat.count - 1))
+                        spDpi.setSelection(obj.optInt("dpi", 2).coerceIn(0, spDpi.count - 1))
+                        spColor.setSelection(obj.optInt("color", 0).coerceIn(0, spColor.count - 1))
+                        spSource.setSelection(obj.optInt("src", 0).coerceIn(0, spSource.count - 1))
+                        spOrigSize.setSelection(obj.optInt("size", 0).coerceIn(0, spOrigSize.count - 1))
+                        swDuplex.isChecked = obj.optBoolean("duplex", false)
+                        swLandscape.isChecked = obj.optBoolean("landscape", true)
+                        Toast.makeText(this@ScanActivity, "تم تطبيق قالب: ${names[which]}", Toast.LENGTH_SHORT).show()
                     }
-                    if (!gotPage || !pageFile.exists() || pageFile.length() == 0L) {
-                        runCatching { pageFile.delete() }
-                        jobCompletedNaturally = true
-                        break
-                    }
-
-                    // Guard against duplicate buffer frames returned by Single-Pass DADF timing glitches
-                    var curHash = sha256Hex(pageFile)
-                    if (pageIndex > 1 && curHash == prevHash) {
-                        onProgress("جاري انتظار تحديث الصفحة التالية من الفيدر...")
-                        Thread.sleep(900L)
-                        val retryFile = File(tempDir, String.format(java.util.Locale.US, "page_%04d_r.bin", pageIndex))
-                        val gotRetry = fetchNextDocumentToFileWithRetry("$jobUrl/NextDocument", retryFile, onProgress)
-                        if (!gotRetry || !retryFile.exists() || retryFile.length() == 0L) {
-                            runCatching { pageFile.delete() }
-                            runCatching { retryFile.delete() }
-                            jobCompletedNaturally = true
-                            break
-                        }
-                        val retryHash = sha256Hex(retryFile)
-                        if (retryHash == prevHash) {
-                            runCatching { pageFile.delete() }
-                            runCatching { retryFile.delete() }
-                            break
-                        }
-                        runCatching { pageFile.delete() }
-                        pageFile = retryFile
-                        curHash = retryHash
-                    }
-
-                    pageFiles.add(pageFile)
-                    onPageReceived?.invoke()
-                    prevHash = curHash
-                    if (source != "Feeder") {
-                        // Drain NextDocument once more on Platen (expecting 404/204/410) so Xerox marks the job Completed
-                        // instead of aborting and printing "Scan To Confirmation Report: Images Filed 0 / Bytes Filed 0".
-                        runCatching {
-                            Thread.sleep(300L)
-                            val drainConn = openConnection("$jobUrl/NextDocument", "GET", 8000).apply {
-                                setRequestProperty("Connection", "close")
-                            }
-                            try {
-                                val drainCode = drainConn.responseCode
-                                if (drainCode == 204 || drainCode == 404 || drainCode == 410) {
-                                    jobCompletedNaturally = true
+                    .setNeutralButton("حذف قالب") { _, _ ->
+                        AlertDialog.Builder(this@ScanActivity)
+                            .setTitle("اختر القالب المراد حذفه")
+                            .setItems(names) { _, delIdx ->
+                                val next = JSONArray()
+                                for (i in 0 until arr.length()) {
+                                    if (i != delIdx) next.put(arr.getJSONObject(i))
                                 }
-                            } finally {
-                                drainConn.disconnect()
+                                savePresets(next)
+                                Toast.makeText(this@ScanActivity, "تم حذف القالب", Toast.LENGTH_SHORT).show()
                             }
-                        }
-                        break
+                            .setNegativeButton("إلغاء", null)
+                            .show()
                     }
+                    .setNegativeButton("إغلاق", null)
+                    .show()
+            }
+        }
+
+        val btnSavePreset = Button(this).apply {
+            text = "💾 حفظ كقالب"
+            textSize = 12f
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val input = EditText(this@ScanActivity).apply {
+                    hint = "مثلاً: عقد وش وضهر"
+                    setPadding(36, 28, 36, 28)
+                }
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("تسمية قالب لمسة واحدة")
+                    .setView(input)
+                    .setPositiveButton("حفظ") { _, _ ->
+                        val name = input.text.toString().trim().ifEmpty { "قالب سكان" }
+                        val arr = loadPresets()
+                        arr.put(JSONObject().apply {
+                            put("name", name)
+                            put("fmt", spFormat.selectedItemPosition)
+                            put("dpi", spDpi.selectedItemPosition)
+                            put("color", spColor.selectedItemPosition)
+                            put("src", spSource.selectedItemPosition)
+                            put("size", spOrigSize.selectedItemPosition)
+                            put("duplex", swDuplex.isChecked)
+                            put("landscape", swLandscape.isChecked)
+                        })
+                        savePresets(arr)
+                        Toast.makeText(this@ScanActivity, "تم حفظ القالب: $name ✓", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+
+        row.addView(btnOneTouch)
+        row.addView(btnSavePreset)
+        parent.addView(row, idx)
+    }
+
+    private fun runScanStep(appendFromGlass: Boolean, onFirstSuccess: (() -> Unit)? = null) {
+        val printer = lastPrinter ?: return
+        val baseSettings = lastScanSettings ?: return
+        val settings = if (appendFromGlass) {
+            baseSettings.copy(sourceOption = ScanSourceOption.PLATEN, duplex = false, format = "image/jpeg")
+        } else {
+            baseSettings
+        }
+
+        isScanning = true
+        btnStart.isEnabled = false
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        popupDialog?.dismiss()
+        tvStatus.text = if (appendFromGlass) {
+            "جاري سحب الصفحة التالية (${collectedRawPages.size + 1}) من الزجاج..."
+        } else {
+            "جاري تحضير السكان من ${printer.name}..."
+        }
+
+        scope.launch {
+            val res = try {
+                withContext(Dispatchers.IO) {
+                runCatching {
+                    val scanResult = EsclScanner.scan(printer.ip, settings, this@ScanActivity) { msg ->
+                        runOnUiThread { tvStatus.text = msg }
+                    }.getOrThrow()
+
+                    if (appendFromGlass) {
+                        collectedRawPages.addAll(scanResult.rawPages)
+                        val pdfBytes = EsclScanner.wrapJpegsToPdf(collectedRawPages)
+                        val uniqueName = buildUniqueFileName(lastBaseName, "pdf")
+                        val uri = saveToDownloads(uniqueName, "application/pdf", pdfBytes)
+                        Triple(uri, uniqueName, pdfBytes to "application/pdf") to collectedRawPages.size
+                    } else {
+                        lastUsedSource = scanResult.usedSource
+                        lastUsedDpi = scanResult.usedDpi
+                        collectedRawPages.clear()
+                        collectedRawPages.addAll(scanResult.rawPages)
+                        val ext = if (scanResult.mimeType == "application/pdf") "pdf" else "jpg"
+                        val uniqueName = buildUniqueFileName(lastBaseName, ext)
+                        val uri = saveToDownloads(uniqueName, scanResult.mimeType, scanResult.fileBytes)
+                        Triple(uri, uniqueName, scanResult.fileBytes to scanResult.mimeType) to scanResult.pageCount
+                    }
+                }
                 }
             } finally {
-                // Only send DELETE if the job did NOT already finish naturally with 404/204/410.
-                // Sending DELETE after Platen transfer causes Xerox to log cancellation / Confirmation Report!
-                if (!jobCompletedNaturally) {
-                    runCatching { Thread.sleep(400L) }
+                isScanning = false
+                btnStart.isEnabled = true
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+
+            val pair = res.getOrNull()
+            if (pair != null) {
+                val (triple, totalPages) = pair
+                val (uri, fileName, dataPair) = triple
+                val (finalBytes, finalMime) = dataPair
+
+                savedUri = uri
+                savedMime = finalMime
+                savedFileName = fileName
+                lastScannedBytes = finalBytes
+
+                val srcAr = if (lastUsedSource == "Feeder") "الفيدر" else "الزجاج"
+                tvStatus.text = "تم السكان بنجاح ($totalPages صفحة • $srcAr • ${lastUsedDpi} DPI)"
+                if (!appendFromGlass) onFirstSuccess?.invoke()
+                store.addJobLog("SCAN", printer.name, "$fileName ($totalPages ص • ${lastUsedDpi} DPI)", true)
+
+                showScanPreviewPopup(fileName, finalBytes, finalMime, totalPages)
+            } else {
+                val msg = res.exceptionOrNull()?.message ?: "خطأ غير معروف"
+                tvStatus.text = "فشل السكان: $msg"
+                store.addJobLog("SCAN", printer.name, msg, false)
+                AlertDialog.Builder(this@ScanActivity)
+                    .setTitle("فشل السكان")
+                    .setMessage(msg)
+                    .setPositiveButton("حسناً", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showScanPreviewPopup(fileName: String, bytes: ByteArray, mime: String, pageCount: Int) {
+        popupDialog?.dismiss()
+        var currentPage = 0
+        var previewFile: File? = null
+        var actualCount = pageCount
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 24, 36, 20)
+        }
+
+        val info = TextView(this).apply {
+            text = "$fileName\n$pageCount صفحة • ${lastUsedDpi} DPI"
+            textSize = 13f
+            setPadding(0, 0, 0, 12)
+        }
+        root.addView(info)
+
+        val iv = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (260 * resources.displayMetrics.density).toInt()
+            )
+            setBackgroundColor(Color.parseColor("#CBD5E1"))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        root.addView(iv)
+
+        val pagerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = if (mime == "application/pdf" && pageCount > 1) View.VISIBLE else View.GONE
+        }
+        val tvPage = TextView(this).apply {
+            text = "1 / $pageCount"
+            textSize = 13f
+            setPadding(24, 0, 24, 0)
+        }
+
+        fun loadPdfPage(idx: Int) {
+            val f = previewFile ?: return
+            tvPage.text = "${idx + 1} / $actualCount"
+            scope.launch {
+                val bmp = withContext(Dispatchers.IO) {
                     runCatching {
-                        val delConn = openConnection(jobUrl, "DELETE", 6000)
-                        try {
-                            delConn.responseCode
-                        } finally {
-                            delConn.disconnect()
+                        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { r ->
+                                val safe = idx.coerceIn(0, (r.pageCount - 1).coerceAtLeast(0))
+                                r.openPage(safe).use { p ->
+                                    val s = 900f / maxOf(p.width, p.height).toFloat()
+                                    val out = Bitmap.createBitmap((p.width * s).toInt().coerceAtLeast(1), (p.height * s).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                                    out.eraseColor(Color.WHITE)
+                                    p.render(out, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    out
+                                }
+                            }
                         }
-                    }
+                    }.getOrNull()
                 }
-                runCatching { Thread.sleep(400L) }
+                if (bmp != null) iv.setImageBitmap(bmp)
             }
+        }
 
-            if (pageFiles.isEmpty()) {
-                throw IllegalStateException("No pages — السكان فارغ أو لم ترسل الماكينة أي صفحة")
+        val btnPrev = Button(this).apply {
+            text = "◀"
+            setOnClickListener {
+                if (currentPage > 0) {
+                    currentPage--
+                    loadPdfPage(currentPage)
+                }
             }
+        }
+        val btnNext = Button(this).apply {
+            text = "▶"
+            setOnClickListener {
+                if (currentPage < actualCount - 1) {
+                    currentPage++
+                    loadPdfPage(currentPage)
+                }
+            }
+        }
+        pagerRow.addView(btnPrev)
+        pagerRow.addView(tvPage)
+        pagerRow.addView(btnNext)
+        root.addView(pagerRow)
 
-            val wantsPdf = settings.format == "application/pdf"
-            val firstIsPdf = isPdfFile(pageFiles.first())
+        if (mime == "application/pdf") {
+            scope.launch {
+                val cnt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val tmp = File(cacheDir, "popup_scan_preview.pdf")
+                        FileOutputStream(tmp).use { it.write(bytes) }
+                        previewFile = tmp
+                        ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { it.pageCount }
+                        }
+                    }.getOrDefault(pageCount)
+                }
+                actualCount = cnt
+                pagerRow.visibility = if (cnt > 1) View.VISIBLE else View.GONE
+                loadPdfPage(0)
+            }
+        } else {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            iv.setImageBitmap(bmp)
+        }
 
-            val finalBytes = when {
-                wantsPdf && firstIsPdf && pageFiles.size == 1 -> pageFiles.first().readBytes()
-                wantsPdf && firstIsPdf && pageFiles.size > 1 -> mergeMultiplePdfs(context, pageF
+        val btnAddGlassPage = Button(this).apply {
+            text = "+ إضافة صفحة أخرى من الزجاج"
+            visibility = if (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN) View.VISIBLE else View.GONE
+            setOnClickListener {
+                popupDialog?.dismiss()
+                runScanStep(appendFromGlass = true)
+            }
+        }
+        val btnOpen = Button(this).apply {
+            text = "فتح الملف مباشرة"
+            setOnClickListener { openSavedFile() }
+        }
+        val btnSaveAs = Button(this).apply {
+            text = "حفظ في فولدر من اختياري"
+            setOnClickListener { saveAsLauncher.launch(savedFileName) }
+        }
+        val btnShare = Button(this).apply {
+            text = "مشاركة (واتساب / غيره)"
+            setOnClickListener { shareSavedFile() }
+        }
+        root.addView(btnAddGlassPage)
+        root.addView(btnOpen)
+        root.addView(btnSaveAs)
+        root.addView(btnShare)
+
+        popupDialog = AlertDialog.Builder(this)
+            .setTitle("معاينة السكان")
+            .setView(root)
+            .setNegativeButton("إغلاق", null)
+            .create()
+        popupDialog?.show()
+    }
+
+    private fun openSavedFile() {
+        val uri = savedUri
+        if (uri == null) {
+            Toast.makeText(this, "اضغط «حفظ في فولدر من اختياري» أولاً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, savedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(viewIntent, "فتح الملف باستخدام"))
+        }.onFailure {
+            Toast.makeText(this, "لم يتم العثور على تطبيق مناسب لفتح الملف", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareSavedFile() {
+        val uri = savedUri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = savedMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "مشاركة ملف السكان"))
+    }
+
+    override fun onSupportNavigateUp(): Boolean {
+        finish()
+        return true
+    }
+
+    override fun onDestroy() {
+        popupDialog?.dismiss()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun generateUniqueBaseName(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
+        return "XeroxScan_${fmt.format(Date())}"
+    }
+
+    private fun buildUniqueFileName(base: String, ext: String): String {
+        val cleanBase = base.removeSuffix(".pdf").removeSuffix(".jpg").removeSuffix(".jpeg")
+        val stamp = SimpleDateFormat("HHmmss", Locale.US).format(Date())
+        return if (cleanBase.matches(Regex(".*\\d{2}-\\d{2}-\\d{2}$"))) {
+            "$cleanBase.$ext"
+        } else {
+            "${cleanBase}_$stamp.$ext"
+        }
+    }
+
+    private fun saveToDownloads(fileName: String, mime: String, bytes: ByteArray): Uri? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FixPrint")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return null
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            uri
+        } else {
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "FixPrint")
+            dir.mkdirs()
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { it.write(bytes) }
+            Uri.fromFile(file)
+        }
+    }.getOrNull()
+}
