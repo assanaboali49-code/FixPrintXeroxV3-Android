@@ -187,6 +187,7 @@ object EsclScanner {
         ip: String,
         settings: ScanSettings,
         context: Context? = null,
+        onSaveJpgPage: ((pageIndex: Int, pageFile: File, usedSource: String) -> Unit)? = null,
         onProgress: (String) -> Unit = {}
     ): Result<ScanResult> = runCatching {
         val cleanIp = ip.trim()
@@ -246,6 +247,7 @@ object EsclScanner {
             requestFormat = effectiveFormat,
             useLegacyScanNamespace = false,
             context = context,
+            onSaveJpgPage = onSaveJpgPage,
             onProgress = onProgress,
             onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
         )
@@ -269,6 +271,7 @@ object EsclScanner {
                 requestFormat = effectiveFormat,
                 useLegacyScanNamespace = false,
                 context = context,
+                onSaveJpgPage = onSaveJpgPage,
                 onProgress = onProgress,
                 onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
             )
@@ -290,6 +293,7 @@ object EsclScanner {
                 requestFormat = effectiveFormat,
                 useLegacyScanNamespace = true,
                 context = context,
+                onSaveJpgPage = onSaveJpgPage,
                 onProgress = onProgress,
                 onPageReceived = { if (resolvedSource == "Feeder") feederDeliveredAnyPage = true }
             )
@@ -315,6 +319,7 @@ object EsclScanner {
                 requestFormat = platenFmt,
                 useLegacyScanNamespace = false,
                 context = context,
+                onSaveJpgPage = onSaveJpgPage,
                 onProgress = onProgress
             )
             if (platenTry.isSuccess) return@runCatching platenTry.getOrThrow()
@@ -333,6 +338,7 @@ object EsclScanner {
                 requestFormat = effectiveFormat,
                 useLegacyScanNamespace = false,
                 context = context,
+                onSaveJpgPage = onSaveJpgPage,
                 onProgress = onProgress
             ).getOrThrow()
         }
@@ -350,6 +356,7 @@ object EsclScanner {
         requestFormat: String,
         useLegacyScanNamespace: Boolean,
         context: Context?,
+        onSaveJpgPage: ((pageIndex: Int, pageFile: File, usedSource: String) -> Unit)? = null,
         onProgress: (String) -> Unit,
         onPageReceived: (() -> Unit)? = null
     ): Result<ScanResult> = runCatching {
@@ -419,6 +426,10 @@ object EsclScanner {
 
                     pageFiles.add(pageFile)
                     onPageReceived?.invoke()
+                    // Stream each JPG directly to storage when output is image/jpeg (prevents losing pages 2..N and saves RAM)
+                    if (settings.format != "application/pdf" && onSaveJpgPage != null && !isPdfFile(pageFile)) {
+                        runCatching { onSaveJpgPage(pageFiles.size, pageFile, source) }
+                    }
                     prevHash = curHash
                     if (source != "Feeder") {
                         // Drain NextDocument once more on Platen (expecting 404/204/410) so Xerox marks the job Completed
