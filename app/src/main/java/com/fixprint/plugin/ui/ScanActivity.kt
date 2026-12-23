@@ -449,4 +449,168 @@ class ScanActivity : AppCompatActivity() {
                         ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                             PdfRenderer(pfd).use { r ->
                                 val safe = idx.coerceIn(0, (r.pageCount - 1).coerceAtLeast(0))
-                                r.openPage(safe)
+                                r.openPage(safe).use { p ->
+                                    val s = 900f / maxOf(p.width, p.height).toFloat()
+                                    val out = Bitmap.createBitmap((p.width * s).toInt().coerceAtLeast(1), (p.height * s).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                                    out.eraseColor(Color.WHITE)
+                                    p.render(out, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    out
+                                }
+                            }
+                        }
+                    }.getOrNull()
+                }
+                if (bmp != null) iv.setImageBitmap(bmp)
+            }
+        }
+
+        val btnPrev = Button(this).apply {
+            text = "◀"
+            setOnClickListener {
+                if (currentPage > 0) {
+                    currentPage--
+                    loadPdfPage(currentPage)
+                }
+            }
+        }
+        val btnNext = Button(this).apply {
+            text = "▶"
+            setOnClickListener {
+                if (currentPage < actualCount - 1) {
+                    currentPage++
+                    loadPdfPage(currentPage)
+                }
+            }
+        }
+        pagerRow.addView(btnPrev)
+        pagerRow.addView(tvPage)
+        pagerRow.addView(btnNext)
+        root.addView(pagerRow)
+
+        if (mime == "application/pdf") {
+            scope.launch {
+                val cnt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val tmp = File(cacheDir, "popup_scan_preview.pdf")
+                        FileOutputStream(tmp).use { it.write(bytes) }
+                        previewFile = tmp
+                        ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { it.pageCount }
+                        }
+                    }.getOrDefault(pageCount)
+                }
+                actualCount = cnt
+                pagerRow.visibility = if (cnt > 1) View.VISIBLE else View.GONE
+                loadPdfPage(0)
+            }
+        } else {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            iv.setImageBitmap(bmp)
+        }
+
+        val btnAddGlassPage = Button(this).apply {
+            text = "+ إضافة صفحة أخرى من الزجاج"
+            visibility = if (lastUsedSource == "Platen" || lastScanSettings?.sourceOption == ScanSourceOption.PLATEN) View.VISIBLE else View.GONE
+            setOnClickListener {
+                popupDialog?.dismiss()
+                runScanStep(appendFromGlass = true)
+            }
+        }
+        val btnOpen = Button(this).apply {
+            text = "فتح الملف مباشرة"
+            setOnClickListener { openSavedFile() }
+        }
+        val btnSaveAs = Button(this).apply {
+            text = "حفظ في فولدر من اختياري"
+            setOnClickListener { saveAsLauncher.launch(savedFileName) }
+        }
+        val btnShare = Button(this).apply {
+            text = "مشاركة (واتساب / غيره)"
+            setOnClickListener { shareSavedFile() }
+        }
+        root.addView(btnAddGlassPage)
+        root.addView(btnOpen)
+        root.addView(btnSaveAs)
+        root.addView(btnShare)
+
+        popupDialog = AlertDialog.Builder(this)
+            .setTitle("معاينة السكان")
+            .setView(root)
+            .setNegativeButton("إغلاق", null)
+            .create()
+        popupDialog?.show()
+    }
+
+    private fun openSavedFile() {
+        val uri = savedUri
+        if (uri == null) {
+            Toast.makeText(this, "اضغط «حفظ في فولدر من اختياري» أولاً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, savedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(viewIntent, "فتح الملف باستخدام"))
+        }.onFailure {
+            Toast.makeText(this, "لم يتم العثور على تطبيق مناسب لفتح الملف", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareSavedFile() {
+        val uri = savedUri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = savedMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "مشاركة ملف السكان"))
+    }
+
+    override fun onSupportNavigateUp(): Boolean {
+        finish()
+        return true
+    }
+
+    override fun onDestroy() {
+        popupDialog?.dismiss()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun generateUniqueBaseName(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
+        return "XeroxScan_${fmt.format(Date())}"
+    }
+
+    private fun buildUniqueFileName(base: String, ext: String): String {
+        val cleanBase = base.removeSuffix(".pdf").removeSuffix(".jpg").removeSuffix(".jpeg")
+        val stamp = SimpleDateFormat("HHmmss", Locale.US).format(Date())
+        return if (cleanBase.matches(Regex(".*\\d{2}-\\d{2}-\\d{2}$"))) {
+            "$cleanBase.$ext"
+        } else {
+            "${cleanBase}_$stamp.$ext"
+        }
+    }
+
+    private fun saveToDownloads(fileName: String, mime: String, bytes: ByteArray): Uri? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FixPrint")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return null
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            uri
+        } else {
+            val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "FixPrint")
+            dir.mkdirs()
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { it.write(bytes) }
+            Uri.fromFile(file)
+        }
+    }.getOrNull()
+}
